@@ -9,6 +9,7 @@ import requests
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from flask import Flask, request
+from control_bot import register_control_bot
 
 # LEADPULSE — Telegram CRM bot
 # Required Render variables: BOT_TOKEN, DATABASE_URL
@@ -1233,6 +1234,8 @@ def webhook():
 # -------------------------- STARTUP -----------------------
 
 init_db()
+
+register_control_bot(app, DATABASE_URL, os.getenv("CONTROL_BOT_TOKEN"), ADMIN_IDS)
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "10000"))
