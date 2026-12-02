@@ -119,6 +119,11 @@ def init_db():
         discount_percent INTEGER NOT NULL DEFAULT 0,duration_days INTEGER NOT NULL DEFAULT 30,
         max_uses INTEGER,uses_count INTEGER NOT NULL DEFAULT 0,expires_at TIMESTAMPTZ,
         is_active BOOLEAN NOT NULL DEFAULT TRUE)""",
+        """CREATE TABLE IF NOT EXISTS discount_settings(
+        plan_code TEXT PRIMARY KEY REFERENCES plans(code),
+        discount_percent INTEGER NOT NULL DEFAULT 0
+            CHECK(discount_percent BETWEEN 0 AND 90),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()""",
         """CREATE TABLE IF NOT EXISTS user_rate_limits(
         user_id BIGINT PRIMARY KEY,window_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         message_count INTEGER NOT NULL DEFAULT 0,blocked_until TIMESTAMPTZ)""",
@@ -371,7 +376,99 @@ def lead_wizard(chat_id, uid, state, data, value):
         return True
     return False
 
+# ---------------- PROMO CODES / DISCOUNTS ----------------
 
+def get_discount(plan_code):
+    row = one(
+        """SELECT discount_percent
+           FROM discount_settings
+           WHERE plan_code=%s""",
+        (plan_code,)
+    )
+    return int(row["discount_percent"]) if row else 0
+
+
+def get_promo(code, plan_code):
+    if not code:
+        return None
+
+    return one(
+        """SELECT *
+           FROM promo_codes
+           WHERE UPPER(code)=UPPER(%s)
+             AND plan_code=%s
+             AND is_active=TRUE
+             AND (expires_at IS NULL OR expires_at>NOW())
+             AND (max_uses IS NULL OR uses_count<max_uses)""",
+        (code, plan_code)
+    )
+
+
+def calculate_price(plan_code, promo=None):
+    plan = PLANS.get(plan_code)
+
+    if not plan or plan_code == "free":
+        return None
+
+    base = int(plan["stars"])
+    discount = get_discount(plan_code)
+    promo_row = get_promo(promo, plan_code)
+
+    promo_percent = (
+        int(promo_row["discount_percent"])
+        if promo_row else 0
+    )
+
+    # Скидки не суммируются.
+    final_discount = max(discount, promo_percent)
+
+    amount = max(
+        1,
+        round(base * (100 - final_discount) / 100)
+    )
+
+    return {
+        "base": base,
+        "amount": amount,
+        "discount": final_discount,
+        "promo": promo_row
+    }
+
+
+def apply_promo(chat_id, uid, code):
+    code = code.strip().upper()
+
+    if not 3 <= len(code) <= 40:
+        send(chat_id, "⚠️ Некорректный промокод.")
+        return
+
+    promo = one(
+        """SELECT * FROM promo_codes
+           WHERE UPPER(code)=UPPER(%s)
+             AND is_active=TRUE
+             AND (expires_at IS NULL OR expires_at>NOW())
+             AND (max_uses IS NULL OR uses_count<max_uses)""",
+        (code,)
+    )
+
+    if not promo:
+        send(chat_id, "❌ Промокод не найден, отключён или закончился.")
+        return
+
+    set_state(uid, "promo_applied", {
+        "code": promo["code"],
+        "plan_code": promo["plan_code"]
+    })
+
+    send(
+        chat_id,
+        f"🎉 Промокод {promo['code']} применён!\n\n"
+        f"Тариф: {promo['plan_code'].upper()}\n"
+        f"Скидка: {promo['discount_percent']}%\n\n"
+        f"Для покупки используй:\n"
+        f"/buy {promo['plan_code']}"
+    )
+    
 # ---------------- PAYMENTS ----------------
 
 def plans_text():
@@ -391,25 +488,117 @@ def plans_markup():
 
 def invoice(chat_id, company, code):
     p = PLANS.get(code)
-    if not p or code == "free":
-        send(chat_id,"Неизвестный тариф."); return
-    s = subscription(company["id"])
-    if s and s["plan_code"] == code and s["ends_at"] and s["ends_at"] > datetime.now(timezone.utc):
-        send(chat_id,"Этот тариф уже активен."); return
-    payload = f"lp:{company['id']}:{code}:{secrets.token_urlsafe(12)}"
-    try:
-        run("""INSERT INTO payments(company_id,plan_code,provider,idempotency_key,amount_rub,amount_stars,currency,status,raw_payload)
-        VALUES(%s,%s,'telegram_stars',%s,%s,%s,'XTR','pending',%s::jsonb)""",
-        (company["id"],code,payload,p["rub"],p["stars"],json.dumps({"owner_id":company["owner_id"]})))
-    except Exception:
-        log.exception("Payment record creation failed"); send(chat_id,"Не удалось создать счёт."); return
-    result = tg("sendInvoice",{"chat_id":chat_id,"title":f"LEADPULSE — {p['name']}",
-        "description":f"Подписка на 30 дней: {p['name']}","payload":payload,
-        "provider_token":"","currency":"XTR","prices":[{"label":f"{p['name']} на 30 дней","amount":p["stars"]}]})
-    if not result.get("ok"):
-        run("UPDATE payments SET status='failed' WHERE idempotency_key=%s AND status='pending'",(payload,))
-        send(chat_id,"Telegram не смог выставить счёт. Попробуйте позже.")
 
+    if not p or code == "free":
+        send(chat_id, "Неизвестный тариф.")
+        return
+
+    s = subscription(company["id"])
+
+    if (
+        s and s["plan_code"] == code
+        and s["ends_at"]
+        and s["ends_at"] > datetime.now(timezone.utc)
+    ):
+        send(chat_id, "Этот тариф уже активен.")
+        return
+
+    state = get_state(company["owner_id"])
+    promo_code = None
+
+    if state and state["state"] == "promo_applied":
+        data = state["data"] or {}
+
+        if data.get("plan_code") == code:
+            promo_code = data.get("code")
+
+    pricing = calculate_price(code, promo_code)
+
+    if not pricing:
+        send(chat_id, "Не удалось рассчитать стоимость.")
+        return
+
+    payload = f"lp:{company['id']}:{code}:{secrets.token_urlsafe(12)}"
+
+    raw = {
+        "owner_id": company["owner_id"],
+        "base_amount_stars": pricing["base"],
+        "discount_percent": pricing["discount"],
+        "promo_code": promo_code,
+        "promo_code_id": (
+            pricing["promo"]["id"]
+            if pricing["promo"] else None
+        ),
+        "duration_days": 30
+    }
+
+    try:
+        run(
+            """INSERT INTO payments(
+                company_id,plan_code,provider,idempotency_key,
+                amount_rub,amount_stars,currency,status,raw_payload
+            )
+            VALUES(
+                %s,%s,'telegram_stars',%s,%s,%s,
+                'XTR','pending',%s::jsonb
+            )""",
+            (
+                company["id"],
+                code,
+                payload,
+                p["rub"],
+                pricing["amount"],
+                json.dumps(raw, ensure_ascii=False)
+            )
+        )
+    except Exception:
+        log.exception("Payment record creation failed")
+        send(chat_id, "Не удалось создать счёт.")
+        return
+
+    description = f"Подписка на 30 дней: {p['name']}"
+
+    if pricing["discount"]:
+        description += f". Скидка {pricing['discount']}%"
+
+    result = tg(
+        "sendInvoice",
+        {
+            "chat_id": chat_id,
+            "title": f"LEADPULSE — {p['name']}",
+            "description": description,
+            "payload": payload,
+            "provider_token": "",
+            "currency": "XTR",
+            "prices": [{
+                "label": f"{p['name']} на 30 дней",
+                "amount": pricing["amount"]
+            }]
+        }
+    )
+
+    if not result.get("ok"):
+        run(
+            """UPDATE payments
+               SET status='failed'
+               WHERE idempotency_key=%s
+                 AND status='pending'""",
+            (payload,)
+        )
+        send(chat_id, "Telegram не смог выставить счёт. Попробуйте позже.")
+        return
+
+    if promo_code:
+        clear_state(company["owner_id"])
+
+    send(
+        chat_id,
+        f"💳 Счёт создан!\n\n"
+        f"Тариф: {p['name']}\n"
+        f"Обычная стоимость: {pricing['base']} ⭐\n"
+        f"Скидка: {pricing['discount']}%\n"
+        f"К оплате: {pricing['amount']} ⭐"
+    )
 
 def precheckout(q):
     p = one("SELECT * FROM payments WHERE idempotency_key=%s AND status='pending'",(q.get("invoice_payload",""),))
