@@ -40,7 +40,7 @@ def init_db():
                 status TEXT NOT NULL DEFAULT 'new'
             )
         """)
-                con.execute("""
+        con.execute("""
             CREATE TABLE IF NOT EXISTS lead_sessions (
                 chat_id INTEGER PRIMARY KEY,
                 company_id INTEGER NOT NULL,
