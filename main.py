@@ -29,7 +29,6 @@ if not DATABASE_URL:
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 app = Flask(__name__)
 
-# Prices in Telegram Stars. RUB prices are informational plan prices.
 PLANS = {
     "free": {"name": "FREE", "price_rub": 0, "stars": 0, "leads": 20, "users": 1},
     "start": {"name": "START", "price_rub": 199, "stars": 120, "leads": 100, "users": 3},
@@ -116,6 +115,12 @@ def init_db():
             duration_days INTEGER NOT NULL DEFAULT 30, max_uses INTEGER,
             uses_count INTEGER NOT NULL DEFAULT 0, expires_at TIMESTAMPTZ,
             is_active BOOLEAN NOT NULL DEFAULT TRUE)""",
+        """CREATE TABLE IF NOT EXISTS user_rate_limits (
+            user_id BIGINT PRIMARY KEY,
+            window_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            message_count INTEGER NOT NULL DEFAULT 0,
+            blocked_until TIMESTAMPTZ
+        )""",
         "CREATE INDEX IF NOT EXISTS idx_leads_company_created ON leads(company_id, created_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_leads_company_status ON leads(company_id, status)",
         "CREATE INDEX IF NOT EXISTS idx_employees_user ON employees(user_id)",
@@ -468,9 +473,7 @@ def process_successful_payment(message):
                     logger.info("Duplicate successful payment update ignored: %s", charge_id)
                     return
                 if currency != "XTR" or amount != payment["amount_stars"]:
-                    cur.execute(
-                        "UPDATE payments SET status='review' WHERE id=%s", (payment["id"],)
-                    )
+                    cur.execute("UPDATE payments SET status='review' WHERE id=%s", (payment["id"],))
                     logger.error("Payment amount/currency mismatch for payment id=%s", payment["id"])
                     return
                 cur.execute(
@@ -653,6 +656,152 @@ def handle_lead_wizard(chat_id, user_id, state, data, text):
     return False
 
 
+# -------------------------- SPAM PROTECTION / DIAGNOSTICS ------------
+
+def check_spam_limit(user_id):
+    """Allow 12 updates per 10 seconds; then block the user for 60 seconds."""
+    if not user_id or str(user_id) in ADMIN_IDS:
+        return True, False
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO user_rate_limits(user_id,window_started_at,message_count,blocked_until)
+                    VALUES(%s,NOW(),1,NULL)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        window_started_at = CASE
+                            WHEN user_rate_limits.blocked_until IS NOT NULL
+                                 AND user_rate_limits.blocked_until > NOW()
+                                THEN user_rate_limits.window_started_at
+                            WHEN user_rate_limits.window_started_at <= NOW() - INTERVAL '10 seconds'
+                                THEN NOW()
+                            ELSE user_rate_limits.window_started_at
+                        END,
+                        message_count = CASE
+                            WHEN user_rate_limits.blocked_until IS NOT NULL
+                                 AND user_rate_limits.blocked_until > NOW()
+                                THEN user_rate_limits.message_count
+                            WHEN user_rate_limits.window_started_at <= NOW() - INTERVAL '10 seconds'
+                                THEN 1
+                            ELSE user_rate_limits.message_count + 1
+                        END,
+                        blocked_until = CASE
+                            WHEN user_rate_limits.blocked_until IS NOT NULL
+                                 AND user_rate_limits.blocked_until > NOW()
+                                THEN user_rate_limits.blocked_until
+                            WHEN user_rate_limits.window_started_at <= NOW() - INTERVAL '10 seconds'
+                                THEN NULL
+                            WHEN user_rate_limits.message_count + 1 > 12
+                                THEN NOW() + INTERVAL '60 seconds'
+                            ELSE NULL
+                        END
+                    RETURNING message_count, blocked_until,
+                        (blocked_until IS NOT NULL AND blocked_until > NOW()) AS is_blocked""",
+                    (user_id,)
+                )
+                row = cur.fetchone()
+                blocked = bool(row["is_blocked"])
+                # Do not send repeated warning messages while the user is blocked.
+                return not blocked, False
+    except Exception:
+        logger.exception("Spam guard failed; allowing update to avoid locking out users")
+        return True, False
+
+
+def run_devtest(chat_id):
+    """Read-only production diagnostics. Does not create invoices or alter subscriptions."""
+    checks = []
+    def add(name, ok, detail=""):
+        checks.append((name, bool(ok), str(detail)))
+
+    try:
+        with open(__file__, "r", encoding="utf-8") as f:
+            current_source = f.read()
+        compile(current_source, __file__, "exec")
+        add("Целостность Python-кода", True, f"Файл компилируется: {len(current_source.splitlines())} строк")
+    except SyntaxError as exc:
+        lines = current_source.splitlines() if "current_source" in locals() else []
+        source_line = lines[exc.lineno - 1].strip() if exc.lineno and len(lines) >= exc.lineno else ""
+        add("Целостность Python-кода", False,
+            f"Строка {exc.lineno}, позиция {exc.offset}: {exc.msg}. Код: {source_line}")
+    except Exception as exc:
+        add("Целостность Python-кода", False, f"{type(exc).__name__}: {exc}")
+
+    required = {
+        "companies": {"id", "name", "owner_id", "invite_code"},
+        "employees": {"id", "company_id", "user_id"},
+        "leads": {"id", "company_id", "client_name", "phone", "request", "status", "priority", "note"},
+        "user_states": {"user_id", "state", "data"},
+        "plans": {"code", "name", "price_rub", "monthly_lead_limit", "employee_limit"},
+        "subscriptions": {"company_id", "plan_code", "status", "starts_at", "ends_at"},
+        "payments": {"id", "company_id", "plan_code", "idempotency_key", "amount_stars", "status"},
+        "payment_events": {"provider", "provider_event_id", "payment_id", "event_type"},
+        "promo_codes": {"code", "plan_code", "duration_days"},
+        "user_rate_limits": {"user_id", "window_started_at", "message_count", "blocked_until"},
+    }
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 AS ok")
+                add("Подключение PostgreSQL", cur.fetchone()["ok"] == 1, "SELECT 1")
+                for table, expected_columns in required.items():
+                    cur.execute(
+                        """SELECT column_name FROM information_schema.columns
+                        WHERE table_schema=current_schema() AND table_name=%s""", (table,)
+                    )
+                    found = {r["column_name"] for r in cur.fetchall()}
+                    missing = expected_columns - found
+                    add(f"Таблица {table}", not missing,
+                        "OK" if not missing else "Нет колонок: " + ", ".join(sorted(missing)))
+                cur.execute("SELECT code,monthly_lead_limit,employee_limit FROM plans")
+                plan_rows = {r["code"]: r for r in cur.fetchall()}
+                for code, p in PLANS.items():
+                    row = plan_rows.get(code)
+                    valid = bool(row and row["monthly_lead_limit"] == p["leads"] and row["employee_limit"] == p["users"])
+                    add(f"Тариф {code.upper()}", valid,
+                        "Лимиты совпадают" if valid else "Лимиты в БД не совпадают с конфигурацией")
+                cur.execute(
+                    """SELECT indexname FROM pg_indexes
+                    WHERE schemaname=current_schema() AND tablename IN ('payments','payment_events')"""
+                )
+                indexes = {r["indexname"] for r in cur.fetchall()}
+                add("Индексы платежей", "payments_pkey" in indexes and "payment_events_pkey" in indexes,
+                    ", ".join(sorted(indexes)) or "Индексы не найдены")
+    except Exception as exc:
+        add("Проверка PostgreSQL/структуры", False, f"{type(exc).__name__}: {exc}")
+
+    for name in ("handle_message", "handle_callback", "process_pre_checkout",
+                 "process_successful_payment", "check_spam_limit", "webhook"):
+        add(f"Функция {name}", callable(globals().get(name)), "Загружена" if callable(globals().get(name)) else "Не найдена")
+
+    try:
+        me = tg("getMe")
+        add("Telegram Bot API", bool(me.get("ok")), me.get("result", {}).get("username", "API недоступен"))
+        wh = tg("getWebhookInfo")
+        wh_info = wh.get("result", {}) if wh.get("ok") else {}
+        webhook_url = wh_info.get("url", "")
+        webhook_ok = bool(wh.get("ok") and webhook_url.endswith("/webhook") and not wh_info.get("last_error_message"))
+        detail = webhook_url or "Webhook URL не задан"
+        if wh_info.get("last_error_message"):
+            detail += " | Ошибка: " + str(wh_info["last_error_message"])[:250]
+        add("Telegram Webhook", webhook_ok, detail)
+    except Exception as exc:
+        add("Telegram API/Webhook", False, f"{type(exc).__name__}: {exc}")
+
+    passed = sum(1 for _, ok, _ in checks if ok)
+    failed = len(checks) - passed
+    lines = [f"🧪 LEADPULSE DEVTEST", f"✅ Успешно: {passed}", f"❌ Ошибок: {failed}", ""]
+    for name, ok, detail in checks:
+        lines.append(f"{'✅' if ok else '❌'} {name}")
+        if detail:
+            lines.append(f"   {detail}")
+    lines += ["", "ℹ️ Проверка платежей структурная: реальные списания и активация Stars не запускаются."]
+    output = "\n".join(lines)
+    # Telegram message limit is 4096 characters.
+    for offset in range(0, len(output), 3900):
+        send_message(chat_id, output[offset:offset + 3900])
+
+
 # -------------------------- COMMANDS ----------------------
 
 def handle_message(message):
@@ -702,6 +851,14 @@ def handle_message(message):
             return
 
     command, argument = parse_command(text)
+
+    if command == "/devtest":
+        if str(user_id) not in ADMIN_IDS:
+            send_message(chat_id, "⛔ Команда доступна только разработчику.")
+            return
+        run_devtest(chat_id)
+        return
+
     if command == "/help":
         send_message(chat_id, help_text(), main_keyboard())
         return
@@ -1046,6 +1203,11 @@ def webhook():
             if message.get("successful_payment"):
                 process_successful_payment(message)
             elif user_id and text:
+                allowed, newly_blocked = check_spam_limit(user_id)
+                if not allowed:
+                    if newly_blocked:
+                        send_message(message["chat"]["id"], "⏳ Слишком много сообщений. Подождите минуту и попробуйте снова.")
+                    return "OK", 200
                 state_row = get_state(user_id)
                 if state_row and state_row["state"].startswith("edit_company_"):
                     if text.startswith("/cancel"):
@@ -1056,7 +1218,13 @@ def webhook():
                 else:
                     handle_message(message)
         elif "callback_query" in update:
-            handle_callback(update["callback_query"])
+            callback = update["callback_query"]
+            user_id = callback.get("from", {}).get("id")
+            allowed, newly_blocked = check_spam_limit(user_id)
+            if not allowed:
+                answer_callback(callback.get("id"), "Слишком много действий. Подождите минуту.")
+                return "OK", 200
+            handle_callback(callback)
     except Exception:
         logger.exception("Webhook processing error")
     return "OK", 200
