@@ -8,7 +8,6 @@ import requests
 from flask import Flask, request
 
 TOKEN = os.environ.get("BOT_TOKEN")
-
 if not TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN")
 
@@ -22,7 +21,6 @@ app = Flask(__name__)
 def db():
     con = sqlite3.connect("leadpulse.db")
     con.row_factory = sqlite3.Row
-
     try:
         yield con
         con.commit()
@@ -61,25 +59,35 @@ def init_db():
                 company_id INTEGER NOT NULL,
                 client_name TEXT,
                 phone TEXT,
-                request TEXT,
                 step TEXT NOT NULL
             )
         """)
 
 
-def send_message(chat_id, text):
+def send_message(chat_id, text, reply_markup=None):
     try:
+        data = {"chat_id": chat_id, "text": text}
+        if reply_markup:
+            data["reply_markup"] = reply_markup
+
         response = requests.post(
             f"{API}/sendMessage",
-            json={
-                "chat_id": chat_id,
-                "text": text
-            },
+            json=data,
             timeout=15
         )
         response.raise_for_status()
     except requests.RequestException as error:
         print("Ошибка отправки сообщения:", error)
+
+
+def main_menu():
+    return {
+        "keyboard": [
+            [{"text": "📋 Мои заявки"}, {"text": "📊 Статистика"}],
+            [{"text": "🔗 Ссылка для клиентов"}, {"text": "❓ Помощь"}]
+        ],
+        "resize_keyboard": True
+    }
 
 
 def get_company(user_id):
@@ -90,16 +98,93 @@ def get_company(user_id):
         ).fetchone()
 
 
+def show_leads(chat_id, user_id):
+    company = get_company(user_id)
+
+    if not company:
+        send_message(chat_id, "Сначала создайте компанию: /create")
+        return
+
+    with db() as con:
+        leads = con.execute(
+            """
+            SELECT id, client_name, phone, request, status
+            FROM leads
+            WHERE company_id = ?
+            ORDER BY id DESC
+            LIMIT 20
+            """,
+            (company["id"],)
+        ).fetchall()
+
+    if not leads:
+        send_message(chat_id, "📭 Пока заявок нет.")
+        return
+
+    result = ["📋 Последние заявки:"]
+
+    for lead in leads:
+        status = "✅ Закрыта" if lead["status"] == "completed" else "🆕 Новая"
+        result.append(
+            f"\n№{lead['id']} — {lead['client_name']}\n"
+            f"📞 {lead['phone']}\n"
+            f"📝 {lead['request']}\n"
+            f"Статус: {status}"
+        )
+
+    send_message(chat_id, "\n".join(result), main_menu())
+
+
+def show_stats(chat_id, user_id):
+    company = get_company(user_id)
+
+    if not company:
+        send_message(chat_id, "Сначала создайте компанию: /create")
+        return
+
+    with db() as con:
+        stats = con.execute(
+            """
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN status = 'new' THEN 1 ELSE 0 END) AS new_count,
+                SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_count
+            FROM leads
+            WHERE company_id = ?
+            """,
+            (company["id"],)
+        ).fetchone()
+
+    send_message(
+        chat_id,
+        f"📊 Статистика компании «{company['name']}»\n\n"
+        f"📥 Всего заявок: {stats['total'] or 0}\n"
+        f"🆕 Новых: {stats['new_count'] or 0}\n"
+        f"✅ Закрытых: {stats['completed_count'] or 0}",
+        main_menu()
+    )
+
+
 def handle_message(message):
     chat_id = message["chat"]["id"]
     user_id = message["from"]["id"]
     text = message.get("text", "").strip()
 
     if not text:
-        send_message(chat_id, "Пожалуйста, отправьте текстовое сообщение.")
+        send_message(chat_id, "Отправьте, пожалуйста, текстовое сообщение.")
         return
 
-    # START
+    # Отмена заполнения
+    if text == "/cancel":
+        with db() as con:
+            con.execute(
+                "DELETE FROM lead_sessions WHERE chat_id = ?",
+                (chat_id,)
+            )
+        send_message(chat_id, "❌ Заполнение отменено.")
+        return
+
+    # Старт и клиентская ссылка
     if text.startswith("/start"):
         parts = text.split(maxsplit=1)
 
@@ -125,68 +210,57 @@ def handle_message(message):
             send_message(
                 chat_id,
                 f"👋 Вы оставляете заявку компании «{company['name']}».\n\n"
-                "Как вас зовут?"
+                "Как вас зовут?\n\n"
+                "Для отмены отправьте /cancel"
             )
             return
 
         send_message(
             chat_id,
             "👋 Добро пожаловать в LEADPULSE!\n\n"
-            "Создайте компанию командой:\n"
-            "/create Название компании\n\n"
-            "Ваши заявки: /leads\n"
-            "Ссылка для клиентов: /link\n"
-            "Помощь: /help"
+            "Создайте компанию:\n/create Название\n\n"
+            "📋 Заявки: /leads\n"
+            "📊 Статистика: /stats\n"
+            "🔗 Ссылка: /link",
+            main_menu()
         )
         return
 
-    # CANCEL
-    if text == "/cancel":
-        with db() as con:
-            con.execute(
-                "DELETE FROM lead_sessions WHERE chat_id = ?",
-                (chat_id,)
-            )
-
-        send_message(chat_id, "Действие отменено.")
-        return
-
-    # HELP
-    if text == "/help":
+    # Помощь
+    if text in ("/help", "❓ Помощь"):
         send_message(
             chat_id,
             "📚 Команды LEADPULSE:\n\n"
             "/create Название — создать компанию\n"
-            "/link — получить ссылку для клиентов\n"
-            "/leads — посмотреть заявки\n"
+            "/link — ссылка для клиентов\n"
+            "/leads — список заявок\n"
+            "/stats — статистика\n"
             "/done НОМЕР — закрыть заявку\n"
-            "/cancel — отменить заполнение заявки"
+            "/cancel — отменить заполнение",
+            main_menu()
         )
         return
 
-    # CREATE COMPANY
+    # Создание компании
     if text == "/create" or text.startswith("/create "):
         name = text[len("/create"):].strip()
 
         if not name:
-            send_message(
-                chat_id,
-                "Напишите название компании:\n/create Моя компания"
-            )
+            send_message(chat_id, "Укажите название:\n/create Моя компания")
             return
 
         with db() as con:
-            existing = con.execute(
+            company = con.execute(
                 "SELECT name, code FROM companies WHERE owner_id = ?",
                 (user_id,)
             ).fetchone()
 
-            if existing:
-                company_name = existing["name"]
-                code = existing["code"]
+            if company:
+                company_name = company["name"]
+                code = company["code"]
             else:
-                code = secrets.token_urlsafe(8)
                 company_name = name[:100]
+                code = secrets.token_urlsafe(8)
 
                 con.execute(
                     "INSERT INTO companies (owner_id, name, code) "
@@ -198,62 +272,38 @@ def handle_message(message):
             chat_id,
             f"✅ Компания «{company_name}» готова!\n\n"
             f"🔗 Ссылка для клиентов:\n"
-            f"https://t.me/{BOT_USERNAME}?start={code}\n\n"
-            "Отправьте эту ссылку своим клиентам."
+            f"https://t.me/{BOT_USERNAME}?start={code}",
+            main_menu()
         )
         return
 
-    # GET COMPANY LINK
-    if text == "/link":
+    # Ссылка
+    if text in ("/link", "🔗 Ссылка для клиентов"):
         company = get_company(user_id)
 
         if not company:
-            send_message(chat_id, "Сначала создайте компанию командой /create.")
+            send_message(chat_id, "Сначала создайте компанию: /create")
             return
 
         send_message(
             chat_id,
             "🔗 Ваша ссылка для клиентов:\n\n"
-            f"https://t.me/{BOT_USERNAME}?start={company['code']}"
+            f"https://t.me/{BOT_USERNAME}?start={company['code']}",
+            main_menu()
         )
         return
 
-    # SHOW LEADS
-    if text == "/leads":
-        company = get_company(user_id)
-
-        if not company:
-            send_message(chat_id, "Сначала создайте компанию командой /create.")
-            return
-
-        with db() as con:
-            leads = con.execute(
-                "SELECT id, client_name, phone, request, status "
-                "FROM leads WHERE company_id = ? "
-                "ORDER BY id DESC LIMIT 20",
-                (company["id"],)
-            ).fetchall()
-
-        if not leads:
-            send_message(chat_id, "📭 Пока заявок нет.")
-            return
-
-        result = ["📋 Последние заявки:"]
-
-        for lead in leads:
-            status = "✅ Закрыта" if lead["status"] == "completed" else "🆕 Новая"
-
-            result.append(
-                f"\n№{lead['id']} — {lead['client_name']}\n"
-                f"📞 {lead['phone']}\n"
-                f"📝 {lead['request']}\n"
-                f"Статус: {status}"
-            )
-
-        send_message(chat_id, "\n".join(result))
+    # Заявки
+    if text in ("/leads", "📋 Мои заявки"):
+        show_leads(chat_id, user_id)
         return
 
-    # CLOSE LEAD
+    # Статистика
+    if text in ("/stats", "📊 Статистика"):
+        show_stats(chat_id, user_id)
+        return
+
+    # Закрытие заявки
     if text.startswith("/done"):
         parts = text.split()
 
@@ -261,12 +311,12 @@ def handle_message(message):
             send_message(chat_id, "Используйте: /done НОМЕР")
             return
 
-        lead_id = int(parts[1])
         company = get_company(user_id)
-
         if not company:
-            send_message(chat_id, "Сначала создайте компанию командой /create.")
+            send_message(chat_id, "Сначала создайте компанию: /create")
             return
+
+        lead_id = int(parts[1])
 
         with db() as con:
             result = con.execute(
@@ -279,10 +329,9 @@ def handle_message(message):
             send_message(chat_id, f"✅ Заявка №{lead_id} закрыта.")
         else:
             send_message(chat_id, "Заявка не найдена.")
-
         return
 
-    # CLIENT APPLICATION FORM
+    # Заполнение заявки клиентом
     with db() as con:
         session = con.execute(
             "SELECT * FROM lead_sessions WHERE chat_id = ?",
@@ -297,7 +346,6 @@ def handle_message(message):
                     "WHERE chat_id = ?",
                     (text[:100], chat_id)
                 )
-
                 send_message(chat_id, "📞 Теперь отправьте номер телефона.")
                 return
 
@@ -308,7 +356,6 @@ def handle_message(message):
                     "WHERE chat_id = ?",
                     (text[:30], chat_id)
                 )
-
                 send_message(chat_id, "📝 Опишите, какая услуга вам нужна.")
                 return
 
@@ -325,10 +372,26 @@ def handle_message(message):
                     )
                 )
 
+                owner = con.execute(
+                    "SELECT owner_id, name FROM companies WHERE id = ?",
+                    (session["company_id"],)
+                ).fetchone()
+
                 con.execute(
                     "DELETE FROM lead_sessions WHERE chat_id = ?",
                     (chat_id,)
                 )
+
+                if owner:
+                    notification = (
+                        f"🔔 Новая заявка!\n\n"
+                        f"🏢 Компания: {owner['name']}\n"
+                        f"👤 Клиент: {session['client_name']}\n"
+                        f"📞 Телефон: {session['phone']}\n"
+                        f"📝 Запрос: {text[:1000]}\n\n"
+                        "Посмотреть все заявки: /leads"
+                    )
+                    send_message(owner["owner_id"], notification, main_menu())
 
                 send_message(
                     chat_id,
@@ -340,7 +403,6 @@ def handle_message(message):
     send_message(chat_id, "Неизвестная команда. Используйте /help.")
 
 
-# Initialize database when the application starts
 init_db()
 
 
