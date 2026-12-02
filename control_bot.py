@@ -1,18 +1,21 @@
 """
-LEADPULSE CONTROL — отдельный read-only бот разработчика.
-Подключается к существующему Flask-приложению и общей PostgreSQL базе.
+LEADPULSE CONTROL — read-only developer console.
+Uses the existing PostgreSQL database; does not modify business data.
 """
 
 import logging
+import os
 import secrets
+from pathlib import Path
+
 import requests
 from flask import request
 
 logger = logging.getLogger("leadpulse.control")
 
 
-def register_control_bot(app, database_url, bot_token, admin_ids):
-    """Регистрирует /control-webhook и настраивает webhook второго Telegram-бота."""
+def register_control_bot(app, database_url, bot_token, admin_ids, main_bot_token=None):
+    """Register the developer bot webhook and its read-only diagnostics."""
     if not bot_token:
         logger.info("CONTROL_BOT_TOKEN отсутствует: CONTROL-бот отключён")
         return
@@ -20,82 +23,77 @@ def register_control_bot(app, database_url, bot_token, admin_ids):
     import psycopg2
     from psycopg2.extras import RealDictCursor
 
-    api = f"https://api.telegram.org/bot{bot_token}"
-    allowed_admins = {str(value) for value in admin_ids}
+    control_api = f"https://api.telegram.org/bot{bot_token}"
+    main_api = f"https://api.telegram.org/bot{main_bot_token}" if main_bot_token else None
+    allowed_admins = {str(value).strip() for value in admin_ids if str(value).strip()}
     webhook_secret = secrets.token_urlsafe(32)
 
     def db_query(sql, params=(), many=False):
+        """Run a strictly read-only database query."""
         conn = psycopg2.connect(
             database_url,
             sslmode="require",
-            cursor_factory=RealDictCursor,
             connect_timeout=10,
+            cursor_factory=RealDictCursor,
         )
         try:
+            conn.set_session(readonly=True, autocommit=False)
             with conn.cursor() as cur:
                 cur.execute(sql, params)
                 result = cur.fetchall() if many else cur.fetchone()
-            conn.commit()
-            return result
-        except Exception:
             conn.rollback()
-            raise
+            return result
         finally:
             conn.close()
 
-    def tg(method, payload=None):
+    def tg(api, method, payload=None):
         try:
             response = requests.post(
                 f"{api}/{method}", json=payload or {}, timeout=15
             )
             data = response.json()
             if not data.get("ok"):
-                logger.warning("CONTROL Telegram API %s: %s", method, data)
+                logger.warning("CONTROL Telegram API %s returned an error", method)
             return data
         except Exception:
-            logger.exception("CONTROL Telegram API error: %s", method)
-            return {"ok": False}
+            logger.exception("CONTROL Telegram API request failed: %s", method)
+            return {"ok": False, "description": "Telegram API request failed"}
 
-    def send(chat_id, text):
-        return tg("sendMessage", {"chat_id": chat_id, "text": text})
+    def send(chat_id, message):
+        # Telegram message text limit is 4096 characters; leave a safety margin.
+        message = str(message)
+        chunks = [message[i:i + 3800] for i in range(0, len(message), 3800)] or [""]
+        for chunk in chunks:
+            tg(control_api, "sendMessage", {"chat_id": chat_id, "text": chunk})
 
     def is_admin(user_id):
         return str(user_id or "") in allowed_admins
 
     def dashboard():
-        companies = db_query("SELECT COUNT(*) AS n FROM companies")["n"]
-        leads = db_query("SELECT COUNT(*) AS n FROM leads")["n"]
-        users = db_query(
+        row = db_query(
             """SELECT
-                (SELECT COUNT(*) FROM companies) +
-                (SELECT COUNT(*) FROM employees) AS n"""
-        )["n"]
-        paid = db_query(
-            """SELECT COUNT(*) AS n FROM payments
-               WHERE status='succeeded'"""
-        )["n"]
-        pending = db_query(
-            """SELECT COUNT(*) AS n FROM payments
-               WHERE status='pending'"""
-        )["n"]
-        active_paid = db_query(
-            """SELECT COUNT(*) AS n FROM subscriptions
-               WHERE status='active' AND plan_code <> 'free'
-                 AND (ends_at IS NULL OR ends_at > NOW())"""
-        )["n"]
+                (SELECT COUNT(*) FROM companies) AS companies,
+                (SELECT COUNT(*) FROM employees) AS employees,
+                (SELECT COUNT(*) FROM leads) AS leads,
+                (SELECT COUNT(*) FROM payments WHERE status='succeeded') AS paid,
+                (SELECT COUNT(*) FROM payments WHERE status='pending') AS pending,
+                (SELECT COUNT(*) FROM subscriptions
+                 WHERE status='active' AND plan_code <> 'free'
+                   AND (ends_at IS NULL OR ends_at > NOW())) AS active_paid"""
+        )
         return (
             "🛠 LEADPULSE CONTROL\n\n"
-            f"🏢 Компаний: {companies}\n"
-            f"👥 Владельцев и сотрудников: {users}\n"
-            f"📥 Всего заявок: {leads}\n"
-            f"💳 Успешных платежей: {paid}\n"
-            f"⏳ Ожидающих платежей: {pending}\n"
-            f"⭐ Активных платных подписок: {active_paid}"
+            f"🏢 Компаний: {row['companies']}\n"
+            f"👥 Сотрудников: {row['employees']}\n"
+            f"📥 Заявок: {row['leads']}\n"
+            f"💳 Успешных платежей: {row['paid']}\n"
+            f"⏳ Ожидающих платежей: {row['pending']}\n"
+            f"⭐ Активных платных подписок: {row['active_paid']}"
         )
 
     def companies_list():
         rows = db_query(
-            """SELECT c.id,c.name,c.owner_id,c.created_at,
+            """SELECT c.id,c.name,c.owner_id,
                       COALESCE(s.plan_code,'free') AS plan_code
                FROM companies c
                LEFT JOIN subscriptions s ON s.company_id=c.id
@@ -128,23 +126,26 @@ def register_control_bot(app, database_url, bot_token, admin_ids):
         )
         if not row:
             return f"Компания #{company_id} не найдена."
-        expiry = row["ends_at"].strftime("%d.%m.%Y %H:%M UTC") if row["ends_at"] else "без срока"
+        expiry = (
+            row["ends_at"].strftime("%d.%m.%Y %H:%M UTC")
+            if row["ends_at"] else "без срока"
+        )
+        created = row["created_at"].strftime("%d.%m.%Y %H:%M UTC")
         return (
             f"🏢 Компания #{row['id']}: {row['name']}\n"
             f"👤 Владелец: {row['owner_id']}\n"
             f"💳 Тариф: {str(row['plan_code']).upper()}\n"
-            f"📌 Статус подписки: {row['subscription_status']}\n"
+            f"📌 Подписка: {row['subscription_status']}\n"
             f"🗓 До: {expiry}\n"
             f"👥 Сотрудников: {row['employees']}\n"
             f"📥 Заявок: {row['leads']}\n"
-            f"📅 Создана: {row['created_at'].strftime('%d.%m.%Y %H:%M UTC')}"
+            f"📅 Создана: {created}"
         )
 
     def payments_list():
         rows = db_query(
-            """SELECT p.id,p.company_id,p.plan_code,p.amount_rub,p.amount_stars,
-                      p.status,p.created_at
-               FROM payments p ORDER BY p.id DESC LIMIT 10""",
+            """SELECT id,company_id,plan_code,amount_rub,amount_stars,status,created_at
+               FROM payments ORDER BY id DESC LIMIT 10""",
             many=True,
         )
         if not rows:
@@ -158,6 +159,187 @@ def register_control_bot(app, database_url, bot_token, admin_ids):
             )
         return "\n".join(lines)
 
+    def code_check():
+        files = [
+            Path(__file__).resolve().with_name("main.py"),
+            Path(__file__).resolve(),
+        ]
+        lines = ["🧩 Проверка целостности Python:"]
+        overall = True
+        for path in files:
+            try:
+                source = path.read_text(encoding="utf-8")
+                compile(source, str(path), "exec")
+                lines.append(f"✅ {path.name}: OK ({len(source.splitlines())} строк)")
+            except SyntaxError as exc:
+                overall = False
+                source_lines = source.splitlines() if "source" in locals() else []
+                code_line = (
+                    source_lines[exc.lineno - 1].strip()
+                    if exc.lineno and len(source_lines) >= exc.lineno else ""
+                )
+                lines.append(
+                    f"❌ {path.name}: строка {exc.lineno}, позиция {exc.offset}: "
+                    f"{exc.msg}\nКод: {code_line}"
+                )
+            except Exception as exc:
+                overall = False
+                lines.append(f"❌ {path.name}: {type(exc).__name__}: {exc}")
+        lines.insert(0, "✅ Проверка кода пройдена." if overall else "⚠️ Найдены ошибки кода.")
+        return "\n".join(lines), overall
+
+    def db_check():
+        required = {
+            "companies": {"id", "name", "owner_id", "invite_code"},
+            "employees": {"id", "company_id", "user_id"},
+            "leads": {"id", "company_id", "client_name", "phone", "request", "status", "priority", "note"},
+            "user_states": {"user_id", "state", "data"},
+            "plans": {"code", "name", "price_rub", "monthly_lead_limit", "employee_limit"},
+            "subscriptions": {"company_id", "plan_code", "status", "starts_at", "ends_at"},
+            "payments": {"id", "company_id", "plan_code", "idempotency_key", "amount_stars", "status"},
+            "payment_events": {"provider", "provider_event_id", "payment_id", "event_type"},
+            "promo_codes": {"code", "plan_code", "duration_days"},
+            "user_rate_limits": {"user_id", "window_started_at", "message_count", "blocked_until"},
+        }
+        rows = db_query(
+            """SELECT table_name,column_name
+               FROM information_schema.columns
+               WHERE table_schema='public'""",
+            many=True,
+        )
+        actual = {}
+        for row in rows:
+            actual.setdefault(row["table_name"], set()).add(row["column_name"])
+        lines = ["🗄 Проверка PostgreSQL:"]
+        ok = True
+        for table, columns in required.items():
+            missing = columns - actual.get(table, set())
+            if missing:
+                ok = False
+                lines.append(f"❌ {table}: нет колонок {', '.join(sorted(missing))}")
+            else:
+                lines.append(f"✅ {table}: структура OK")
+        if ok:
+            lines.insert(0, "✅ База данных и обязательные колонки в порядке.")
+        else:
+            lines.insert(0, "⚠️ В структуре БД обнаружены расхождения.")
+        return "\n".join(lines), ok
+
+    def payment_check():
+        row = db_query(
+            """SELECT
+                COUNT(*) AS total,
+                COUNT(*) FILTER (WHERE status='pending') AS pending,
+                COUNT(*) FILTER (WHERE status='succeeded') AS succeeded,
+                COUNT(*) FILTER (WHERE status='review') AS review,
+                COUNT(*) FILTER (WHERE status NOT IN ('pending','succeeded','review')) AS other
+               FROM payments"""
+        )
+        events = db_query("SELECT COUNT(*) AS n FROM payment_events")["n"]
+        duplicate_charges = db_query(
+            """SELECT COUNT(*) AS n FROM (
+                 SELECT provider_payment_id FROM payments
+                 WHERE provider_payment_id IS NOT NULL
+                 GROUP BY provider_payment_id HAVING COUNT(*) > 1
+               ) q"""
+        )["n"]
+        return (
+            "💳 Диагностика платежей (без списаний и тестовых оплат)\n\n"
+            f"Всего записей: {row['total']}\n"
+            f"Ожидают: {row['pending']}\n"
+            f"Успешные: {row['succeeded']}\n"
+            f"На проверке: {row['review']}\n"
+            f"Другие статусы: {row['other']}\n"
+            f"Событий оплаты: {events}\n"
+            f"Дубликатов provider_payment_id: {duplicate_charges}\n\n"
+            "ℹ️ Проверка только читает базу. Реальные платежи не создаются."
+        ), duplicate_charges == 0
+
+    def bot_check():
+        lines = ["🤖 Проверка Telegram:"]
+        overall = True
+        for name, api, expected_path in (
+            ("Основной бот", main_api, "/webhook"),
+            ("CONTROL", control_api, "/control-webhook"),
+        ):
+            if not api:
+                overall = False
+                lines.append(f"⚠️ {name}: токен не передан в CONTROL")
+                continue
+            me = tg(api, "getMe")
+            info = tg(api, "getWebhookInfo")
+            if not me.get("ok"):
+                overall = False
+                lines.append(f"❌ {name}: getMe не прошёл")
+                continue
+            username = me.get("result", {}).get("username", "unknown")
+            webhook = info.get("result", {}) if info.get("ok") else {}
+            url = webhook.get("url", "")
+            last_error = webhook.get("last_error_message")
+            path_ok = url.endswith(expected_path)
+            if not path_ok or last_error:
+                overall = False
+            lines.append(
+                f"{'✅' if path_ok and not last_error else '⚠️'} {name} @{username}: "
+                f"{'webhook OK' if path_ok else 'неверный webhook'}"
+            )
+            if last_error:
+                lines.append(f"   Последняя ошибка Telegram: {last_error[:300]}")
+        lines.insert(0, "✅ Telegram-проверка пройдена." if overall else "⚠️ Есть проблемы с Telegram.")
+        return "\n".join(lines), overall
+
+    def run_devtest():
+        results = []
+        checks = []
+        try:
+            message, ok = code_check()
+            results.append(message)
+            checks.append(ok)
+        except Exception as exc:
+            results.append(f"❌ Проверка кода: {type(exc).__name__}: {exc}")
+            checks.append(False)
+        try:
+            message, ok = db_check()
+            results.append(message)
+            checks.append(ok)
+        except Exception as exc:
+            results.append(f"❌ Проверка БД: {type(exc).__name__}: {exc}")
+            checks.append(False)
+        try:
+            message, ok = payment_check()
+            results.append(message)
+            checks.append(ok)
+        except Exception as exc:
+            results.append(f"❌ Проверка платежей: {type(exc).__name__}: {exc}")
+            checks.append(False)
+        try:
+            message, ok = bot_check()
+            results.append(message)
+            checks.append(ok)
+        except Exception as exc:
+            results.append(f"❌ Проверка Telegram: {type(exc).__name__}: {exc}")
+            checks.append(False)
+        passed = sum(1 for value in checks if value)
+        results.append(f"\n📊 ИТОГ: {passed}/{len(checks)} блоков без ошибок.")
+        return "\n\n".join(results)
+
+    def help_text():
+        return (
+            "🛠 LEADPULSE CONTROL\n\n"
+            "/stats — общая статистика\n"
+            "/companies — последние компании\n"
+            "/company ID — карточка компании\n"
+            "/payments — последние платежи\n"
+            "/health — соединение с PostgreSQL\n"
+            "/dbcheck — структура базы данных\n"
+            "/payments_check — диагностика платежей\n"
+            "/botcheck — проверка обоих Telegram-ботов\n"
+            "/codecheck — проверка Python-файлов\n"
+            "/devtest — полный комплекс проверок\n"
+            "/help — список команд\n\n"
+            "Режим: только чтение. Команды не меняют тарифы, заявки и платежи."
+        )
+
     def handle_update(update):
         message = update.get("message") or update.get("edited_message")
         if not message:
@@ -165,32 +347,19 @@ def register_control_bot(app, database_url, bot_token, admin_ids):
         user = message.get("from") or {}
         chat_id = (message.get("chat") or {}).get("id")
         user_id = user.get("id")
-        text = (message.get("text") or "").strip()
-        if not chat_id or not text:
+        text_value = (message.get("text") or "").strip()
+        if not chat_id or not text_value:
             return
-
         if not is_admin(user_id):
             send(chat_id, "⛔ Доступ запрещён. Этот бот предназначен только для разработчика.")
-            logger.warning("Unauthorized CONTROL bot access attempt: user_id=%s", user_id)
+            logger.warning("Unauthorized CONTROL access attempt: user_id=%s", user_id)
             return
 
-        command = text.split()[0].split("@")[0].lower()
-        args = text.split()[1:]
-
+        command = text_value.split()[0].split("@")[0].lower()
+        args = text_value.split()[1:]
         try:
             if command in ("/start", "/help"):
-                send(
-                    chat_id,
-                    "🛠 LEADPULSE CONTROL\n\n"
-                    "Доступ разработчика подтверждён.\n\n"
-                    "/stats — общая статистика\n"
-                    "/companies — последние компании\n"
-                    "/company ID — карточка компании\n"
-                    "/payments — последние платежи\n"
-                    "/health — проверка базы данных\n"
-                    "/help — список команд\n\n"
-                    "Режим: просмотр данных. Изменение тарифов и удаление пока отключены.",
-                )
+                send(chat_id, help_text())
             elif command == "/stats":
                 send(chat_id, dashboard())
             elif command == "/companies":
@@ -205,15 +374,25 @@ def register_control_bot(app, database_url, bot_token, admin_ids):
             elif command == "/health":
                 db_query("SELECT 1 AS ok")
                 send(chat_id, "✅ CONTROL подключён. PostgreSQL доступен.")
+            elif command == "/dbcheck":
+                send(chat_id, db_check()[0])
+            elif command == "/payments_check":
+                send(chat_id, payment_check()[0])
+            elif command == "/botcheck":
+                send(chat_id, bot_check()[0])
+            elif command == "/codecheck":
+                send(chat_id, code_check()[0])
+            elif command == "/devtest":
+                send(chat_id, run_devtest())
             else:
                 send(chat_id, "Неизвестная команда. Напиши /help.")
         except Exception:
             logger.exception("CONTROL command failed: %s", command)
-            send(chat_id, "⚠️ Не удалось выполнить команду. Ошибка записана в журнал Render.")
+            send(chat_id, "⚠️ Проверка не выполнена. Подробности записаны в журнал Render.")
 
     def control_webhook():
-        supplied_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
-        if not secrets.compare_digest(supplied_secret, webhook_secret):
+        supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if not secrets.compare_digest(supplied, webhook_secret):
             return "Forbidden", 403
         try:
             handle_update(request.get_json(silent=True) or {})
@@ -228,12 +407,13 @@ def register_control_bot(app, database_url, bot_token, admin_ids):
         methods=["POST"],
     )
 
-    external_url = ( __import__("os").getenv("RENDER_EXTERNAL_URL") or "" ).rstrip("/")
+    external_url = (os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
     if not external_url:
         logger.warning("RENDER_EXTERNAL_URL отсутствует: webhook CONTROL не настроен")
         return
 
     result = tg(
+        control_api,
         "setWebhook",
         {
             "url": external_url + "/control-webhook",
