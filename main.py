@@ -19,7 +19,6 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
 CONTROL_BOT_TOKEN = os.getenv("CONTROL_BOT_TOKEN")
 ADMIN_IDS = {x.strip() for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
-
 if not BOT_TOKEN or not DATABASE_URL:
     raise RuntimeError("BOT_TOKEN and DATABASE_URL must be configured")
 
@@ -86,6 +85,10 @@ def init_db():
         client_name TEXT NOT NULL,phone TEXT NOT NULL,request TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'new',priority TEXT NOT NULL DEFAULT 'normal',
         note TEXT DEFAULT '',created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
+        """CREATE TABLE IF NOT EXISTS user_profiles(
+        user_id BIGINT PRIMARY KEY,first_name TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
         """CREATE TABLE IF NOT EXISTS user_states(
         user_id BIGINT PRIMARY KEY,state TEXT NOT NULL,data JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -169,7 +172,7 @@ def keyboard():
         [{"text": "📥 Заявки"}, {"text": "📊 Статистика"}],
         [{"text": "🏢 Компания"}, {"text": "⚙️ Настройки"}],
         [{"text": "👥 Пользователи"}, {"text": "💳 Тарифы"}],
-        [{"text": "❓ Помощь"}]], "resize_keyboard": True}
+        [{"text": "👤 Мой профиль"}, {"text": "❓ Помощь"}]], "resize_keyboard": True}
 
 
 def ik(rows):
@@ -204,6 +207,36 @@ def get_state(uid):
 
 def clear_state(uid):
     run("DELETE FROM user_states WHERE user_id=%s", (uid,))
+
+
+# ---------------- USER PROFILES / REGISTRATION ----------------
+
+def get_profile(uid):
+    return one("SELECT user_id,first_name FROM user_profiles WHERE user_id=%s", (uid,))
+
+
+def save_profile(uid, first_name):
+    run("""INSERT INTO user_profiles(user_id,first_name,updated_at)
+    VALUES(%s,%s,NOW()) ON CONFLICT(user_id) DO UPDATE
+    SET first_name=EXCLUDED.first_name,updated_at=NOW()""", (uid, first_name))
+
+
+def ask_registration(chat_id, uid, editing=False):
+    set_state(uid, "registration_name", {"editing": editing})
+    if editing:
+        send(chat_id, "✏️ Введите новое имя (от 2 до 50 символов). Для отмены — /cancel.")
+    else:
+        send(chat_id,
+             "👋 Добро пожаловать в LEADPULSE!\n\n"
+             "Давайте познакомимся. Как вас зовут?\n"
+             "Введите имя, которым к вам обращаться.")
+
+
+def profile_text(uid):
+    p = get_profile(uid)
+    if not p:
+        return "Профиль ещё не создан."
+    return f"👤 Ваш профиль LEADPULSE\n\nИмя: {p['first_name']}\n\nИзменить имя: /editprofile"
 
 
 # ---------------- COMPANIES / SUBSCRIPTIONS ----------------
@@ -464,6 +497,15 @@ def begin_company(chat_id, uid):
 
 
 def message_wizard(chat_id, uid, state, data, value):
+    if state == "registration_name":
+        name = " ".join(value.strip().split())
+        if value.startswith("/") or not 2 <= len(name) <= 50:
+            send(chat_id,"Имя должно содержать от 2 до 50 символов. Попробуйте ещё раз или /cancel.")
+            return True
+        save_profile(uid,name)
+        clear_state(uid)
+        send(chat_id,f"🎉 Приятно познакомиться, {name}!\n\nПрофиль создан. Теперь можно пользоваться LEADPULSE.",keyboard())
+        return True
     if state.startswith("lead_"):
         return lead_wizard(chat_id,uid,state,data,value)
     if state == "company_name":
@@ -478,7 +520,9 @@ def message_wizard(chat_id, uid, state, data, value):
         phone = "" if value.lower() == "/skip" else value[:40]
         c = create_company(uid,data["name"],data.get("description",""),phone)
         clear_state(uid)
-        send(chat_id,"✅ Компания создана!\n\n"+company_text(c,"owner")+"\n\n"+subscription_text(c["id"]),keyboard())
+        p = get_profile(uid)
+        who = p["first_name"] if p else "!"
+        send(chat_id,f"✅ {who}, компания создана!\n\n"+company_text(c,"owner")+"\n\n"+subscription_text(c["id"]),keyboard())
         return True
     if state.startswith("edit_"):
         c, role = company_for(uid)
@@ -498,12 +542,13 @@ def message_wizard(chat_id, uid, state, data, value):
 # ---------------- COMMAND HANDLER ----------------
 
 def help_text():
-    return ( "📚 LEADPULSE\n\n/create — создать компанию\n/company — карточка компании\n"
+    return ("📚 LEADPULSE\n\n/create — создать компанию\n/company — карточка компании\n"
     "/settings — настройки владельца\n/leads [new|in_progress|closed] — заявки\n"
     "/lead ID — карточка заявки\n/done ID — закрыть\n/reopen ID — открыть\n"
     "/priority ID high|normal|low — приоритет\n/note ID текст — заметка\n/delete ID — удалить\n"
     "/search текст — поиск\n/stats — статистика\n/employees — сотрудники\n"
     "/add_employee ID — добавить сотрудника\n/remove_employee ID — удалить\n"
+    "/profile — мой профиль\n/editprofile — изменить имя\n"
     "/plans — тарифы\n/subscription — подписка\n/buy start|pro|business — оплата\n/cancel — отмена")
 
 
@@ -518,7 +563,8 @@ def handle_message(m):
         return
     value = {"📥 Заявки":"/leads","📊 Статистика":"/stats","🏢 Компания":"/company",
              "⚙️ Настройки":"/settings","👥 Пользователи":"/employees",
-             "💳 Тарифы":"/plans","❓ Помощь":"/help"}.get(value,value)
+             "💳 Тарифы":"/plans","❓ Помощь":"/help",
+             "👤 Мой профиль":"/profile"}.get(value,value)
     if value.startswith("/cancel"):
         clear_state(uid); send(chat,"Шаг отменён.",keyboard()); return
     if value.startswith("/start"):
@@ -528,12 +574,34 @@ def handle_message(m):
             if c:
                 set_state(uid,"lead_name",{"company_id":c["id"]})
                 send(chat,f"👋 Заявка в компанию «{c['name']}».\nКак вас зовут?"); return
-        send(chat,"👋 Добро пожаловать в LEADPULSE!\n\nСоздайте компанию: /create",keyboard()); return
-    if value.startswith("/create"):
-        begin_company(chat,uid); return
+        profile = get_profile(uid)
+        if not profile:
+            ask_registration(chat,uid)
+        else:
+            send(chat,f"👋 С возвращением, {profile['first_name']}!\n\nДобро пожаловать в LEADPULSE. Чем займёмся сегодня?",keyboard())
+        return
+    if value.startswith("/profile"):
+        p = get_profile(uid)
+        if p:
+            send(chat,profile_text(uid),keyboard())
+        else:
+            ask_registration(chat,uid)
+        return
+    if value.startswith("/editprofile"):
+        if not get_profile(uid):
+            ask_registration(chat,uid)
+        else:
+            ask_registration(chat,uid,editing=True)
+        return
     st = get_state(uid)
     if st and message_wizard(chat,uid,st["state"],st["data"] or {},value):
         return
+    profile = get_profile(uid)
+    if not profile:
+        ask_registration(chat,uid)
+        return
+    if value.startswith("/create"):
+        begin_company(chat,uid); return
     cmd,arg = parse(value)
     if cmd == "/help":
         send(chat,help_text(),keyboard()); return
