@@ -18,7 +18,18 @@ log = logging.getLogger("leadpulse")
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
 CONTROL_BOT_TOKEN = os.getenv("CONTROL_BOT_TOKEN")
-ADMIN_IDS = {x.strip() for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+
+ADMIN_IDS = {
+    x.strip()
+    for x in os.getenv("ADMIN_IDS", "").split(",")
+    if x.strip()
+}
+
+DEV_ID = os.getenv("DEV_ID", "").strip()
+DEV_IDS = {DEV_ID} if DEV_ID else set()
+
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+
 if not BOT_TOKEN or not DATABASE_URL:
     raise RuntimeError("BOT_TOKEN and DATABASE_URL must be configured")
 
@@ -26,20 +37,59 @@ TG = f"https://api.telegram.org/bot{BOT_TOKEN}"
 app = Flask(__name__)
 
 PLANS = {
-    "free": {"name": "FREE", "rub": 0, "stars": 0, "leads": 20, "users": 1},
-    "start": {"name": "START", "rub": 199, "stars": 120, "leads": 100, "users": 3},
-    "pro": {"name": "PRO", "rub": 499, "stars": 300, "leads": 500, "users": 10},
-    "business": {"name": "BUSINESS", "rub": 999, "stars": 600, "leads": None, "users": 30},
+    "free": {
+        "name": "FREE",
+        "rub": 0,
+        "stars": 0,
+        "leads": 20,
+        "users": 1
+    },
+    "start": {
+        "name": "START",
+        "rub": 199,
+        "stars": 120,
+        "leads": 100,
+        "users": 3
+    },
+    "pro": {
+        "name": "PRO",
+        "rub": 499,
+        "stars": 300,
+        "leads": 500,
+        "users": 10
+    },
+    "business": {
+        "name": "BUSINESS",
+        "rub": 999,
+        "stars": 600,
+        "leads": None,
+        "users": 30
+    }
 }
-STATUSES = {"new": "Новая", "in_progress": "В работе", "closed": "Закрыта"}
-PRIORITIES = {"low": "Низкий", "normal": "Обычный", "high": "Высокий"}
+
+STATUSES = {
+    "new": "Новая",
+    "in_progress": "В работе",
+    "closed": "Закрыта"
+}
+
+PRIORITIES = {
+    "low": "Низкий",
+    "normal": "Обычный",
+    "high": "Высокий"
+}
 
 
 # ---------------- DATABASE ----------------
 
 @contextmanager
 def db():
-    conn = psycopg2.connect(DATABASE_URL, sslmode="require", cursor_factory=RealDictCursor)
+    conn = psycopg2.connect(
+        DATABASE_URL,
+        sslmode="require",
+        cursor_factory=RealDictCursor
+    )
+
     try:
         yield conn
         conn.commit()
@@ -74,113 +124,227 @@ def run(sql, args=(), returning=False):
 def init_db():
     ddl = [
         """CREATE TABLE IF NOT EXISTS companies(
-        id BIGSERIAL PRIMARY KEY,name TEXT NOT NULL,description TEXT DEFAULT '',
-        phone TEXT DEFAULT '',owner_id BIGINT NOT NULL,invite_code TEXT UNIQUE NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
+            id BIGSERIAL PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT DEFAULT '',
+            phone TEXT DEFAULT '',
+            owner_id BIGINT NOT NULL,
+            invite_code TEXT UNIQUE NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+
         """CREATE TABLE IF NOT EXISTS employees(
-        id BIGSERIAL PRIMARY KEY,company_id BIGINT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
-        user_id BIGINT NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),UNIQUE(company_id,user_id))""",
+            id BIGSERIAL PRIMARY KEY,
+            company_id BIGINT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+            user_id BIGINT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE(company_id,user_id)
+        )""",
+
         """CREATE TABLE IF NOT EXISTS leads(
-        id BIGSERIAL PRIMARY KEY,company_id BIGINT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
-        client_name TEXT NOT NULL,phone TEXT NOT NULL,request TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'new',priority TEXT NOT NULL DEFAULT 'normal',
-        note TEXT DEFAULT '',created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
+            id BIGSERIAL PRIMARY KEY,
+            company_id BIGINT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+            client_name TEXT NOT NULL,
+            phone TEXT NOT NULL,
+            request TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'new',
+            priority TEXT NOT NULL DEFAULT 'normal',
+            note TEXT DEFAULT '',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+
         """CREATE TABLE IF NOT EXISTS user_profiles(
-        user_id BIGINT PRIMARY KEY,first_name TEXT NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
+            user_id BIGINT PRIMARY KEY,
+            first_name TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+
         """CREATE TABLE IF NOT EXISTS user_states(
-        user_id BIGINT PRIMARY KEY,state TEXT NOT NULL,data JSONB NOT NULL DEFAULT '{}'::jsonb,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
+            user_id BIGINT PRIMARY KEY,
+            state TEXT NOT NULL,
+            data JSONB NOT NULL DEFAULT '{}'::jsonb,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+
         """CREATE TABLE IF NOT EXISTS plans(
-        code TEXT PRIMARY KEY,name TEXT NOT NULL,price_rub INTEGER NOT NULL,
-        monthly_lead_limit INTEGER,employee_limit INTEGER NOT NULL,
-        features JSONB NOT NULL DEFAULT '{}'::jsonb,is_active BOOLEAN NOT NULL DEFAULT TRUE)""",
+            code TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            price_rub INTEGER NOT NULL,
+            monthly_lead_limit INTEGER,
+            employee_limit INTEGER NOT NULL,
+            features JSONB NOT NULL DEFAULT '{}'::jsonb,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE
+        )""",
+
         """CREATE TABLE IF NOT EXISTS subscriptions(
-        id BIGSERIAL PRIMARY KEY,company_id BIGINT NOT NULL UNIQUE REFERENCES companies(id) ON DELETE CASCADE,
-        plan_code TEXT NOT NULL REFERENCES plans(code),status TEXT NOT NULL DEFAULT 'active',
-        starts_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),ends_at TIMESTAMPTZ,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
+            id BIGSERIAL PRIMARY KEY,
+            company_id BIGINT NOT NULL UNIQUE REFERENCES companies(id) ON DELETE CASCADE,
+            plan_code TEXT NOT NULL REFERENCES plans(code),
+            status TEXT NOT NULL DEFAULT 'active',
+            starts_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            ends_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+
         """CREATE TABLE IF NOT EXISTS payments(
-        id BIGSERIAL PRIMARY KEY,company_id BIGINT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
-        plan_code TEXT NOT NULL REFERENCES plans(code),provider TEXT NOT NULL DEFAULT 'telegram_stars',
-        provider_payment_id TEXT UNIQUE,idempotency_key TEXT NOT NULL UNIQUE,
-        amount_rub INTEGER NOT NULL,amount_stars INTEGER,currency TEXT NOT NULL DEFAULT 'XTR',
-        status TEXT NOT NULL DEFAULT 'pending',created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        paid_at TIMESTAMPTZ,raw_payload JSONB NOT NULL DEFAULT '{}'::jsonb)""",
+            id BIGSERIAL PRIMARY KEY,
+            company_id BIGINT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+            plan_code TEXT NOT NULL REFERENCES plans(code),
+            provider TEXT NOT NULL DEFAULT 'telegram_stars',
+            provider_payment_id TEXT UNIQUE,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            amount_rub INTEGER NOT NULL,
+            amount_stars INTEGER,
+            currency TEXT NOT NULL DEFAULT 'XTR',
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            paid_at TIMESTAMPTZ,
+            prechecked_at TIMESTAMPTZ,
+            raw_payload JSONB NOT NULL DEFAULT '{}'::jsonb
+        )""",
+
         """CREATE TABLE IF NOT EXISTS payment_events(
-        id BIGSERIAL PRIMARY KEY,provider TEXT NOT NULL,provider_event_id TEXT NOT NULL,
-        payment_id BIGINT REFERENCES payments(id),event_type TEXT NOT NULL,
-        payload JSONB NOT NULL DEFAULT '{}'::jsonb,processed_at TIMESTAMPTZ,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),UNIQUE(provider,provider_event_id))""",
+            id BIGSERIAL PRIMARY KEY,
+            provider TEXT NOT NULL,
+            provider_event_id TEXT NOT NULL,
+            payment_id BIGINT REFERENCES payments(id),
+            event_type TEXT NOT NULL,
+            payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+            processed_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE(provider,provider_event_id)
+        )""",
+
         """CREATE TABLE IF NOT EXISTS promo_codes(
-        id BIGSERIAL PRIMARY KEY,code TEXT NOT NULL UNIQUE,plan_code TEXT NOT NULL REFERENCES plans(code),
-        discount_percent INTEGER NOT NULL DEFAULT 0,duration_days INTEGER NOT NULL DEFAULT 30,
-        max_uses INTEGER,uses_count INTEGER NOT NULL DEFAULT 0,expires_at TIMESTAMPTZ,
-        is_active BOOLEAN NOT NULL DEFAULT TRUE)""",
+            id BIGSERIAL PRIMARY KEY,
+            code TEXT NOT NULL UNIQUE,
+            plan_code TEXT NOT NULL REFERENCES plans(code),
+            discount_percent INTEGER NOT NULL DEFAULT 0,
+            duration_days INTEGER NOT NULL DEFAULT 30,
+            max_uses INTEGER,
+            uses_count INTEGER NOT NULL DEFAULT 0,
+            expires_at TIMESTAMPTZ,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE
+        )""",
+
         """ALTER TABLE promo_codes
         ADD COLUMN IF NOT EXISTS reserved_uses INTEGER NOT NULL DEFAULT 0
         CHECK(reserved_uses >= 0)""",
+        
+        """ALTER TABLE payments
+        ADD COLUMN IF NOT EXISTS prechecked_at TIMESTAMPTZ""",
+
         """CREATE TABLE IF NOT EXISTS discount_settings(
-        plan_code TEXT PRIMARY KEY REFERENCES plans(code),
-        discount_percent INTEGER NOT NULL DEFAULT 0
-            CHECK(discount_percent BETWEEN 0 AND 90),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
+            plan_code TEXT PRIMARY KEY REFERENCES plans(code),
+            discount_percent INTEGER NOT NULL DEFAULT 0
+                CHECK(discount_percent BETWEEN 0 AND 90),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+
         """CREATE TABLE IF NOT EXISTS user_rate_limits(
-        user_id BIGINT PRIMARY KEY,window_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        message_count INTEGER NOT NULL DEFAULT 0,blocked_until TIMESTAMPTZ)""",
+            user_id BIGINT PRIMARY KEY,
+            window_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            message_count INTEGER NOT NULL DEFAULT 0,
+            blocked_until TIMESTAMPTZ
+        )""",
+
         "CREATE INDEX IF NOT EXISTS idx_leads_company_created ON leads(company_id,created_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_leads_company_status ON leads(company_id,status)",
         "CREATE INDEX IF NOT EXISTS idx_employees_user ON employees(user_id)",
-        "CREATE INDEX IF NOT EXISTS idx_payments_company ON payments(company_id,created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_payments_company ON payments(company_id,created_at DESC)"
     ]
+
     with db() as conn:
         with conn.cursor() as cur:
             for stmt in ddl:
                 cur.execute(stmt)
+
             for code, p in PLANS.items():
-                cur.execute("""INSERT INTO plans(code,name,price_rub,monthly_lead_limit,employee_limit)
-                VALUES(%s,%s,%s,%s,%s) ON CONFLICT(code) DO UPDATE SET
-                name=EXCLUDED.name,price_rub=EXCLUDED.price_rub,
-                monthly_lead_limit=EXCLUDED.monthly_lead_limit,
-                employee_limit=EXCLUDED.employee_limit,is_active=TRUE""",
-                (code,p["name"],p["rub"],p["leads"],p["users"]))
-            cur.execute("""INSERT INTO subscriptions(company_id,plan_code,status)
-            SELECT id,'free','active' FROM companies ON CONFLICT(company_id) DO NOTHING""")
+                cur.execute(
+                    """INSERT INTO plans(
+                        code,name,price_rub,monthly_lead_limit,employee_limit
+                    )
+                    VALUES(%s,%s,%s,%s,%s)
+                    ON CONFLICT(code) DO UPDATE SET
+                        name=EXCLUDED.name,
+                        price_rub=EXCLUDED.price_rub,
+                        monthly_lead_limit=EXCLUDED.monthly_lead_limit,
+                        employee_limit=EXCLUDED.employee_limit,
+                        is_active=TRUE""",
+                    (
+                        code,
+                        p["name"],
+                        p["rub"],
+                        p["leads"],
+                        p["users"]
+                    )
+                )
+
+            cur.execute(
+                """INSERT INTO subscriptions(company_id,plan_code,status)
+                SELECT id,'free','active'
+                FROM companies
+                ON CONFLICT(company_id) DO NOTHING"""
+            )
 
 
 # ---------------- TELEGRAM / COMMON ----------------
 
 def tg(method, payload=None):
     try:
-        r = requests.post(f"{TG}/{method}", json=payload or {}, timeout=25)
+        r = requests.post(
+            f"{TG}/{method}",
+            json=payload or {},
+            timeout=25
+        )
+
         data = r.json()
+
         if not data.get("ok"):
             log.warning("Telegram %s failed: %s", method, data)
+
         return data
+
     except Exception:
         log.exception("Telegram API failure: %s", method)
         return {"ok": False}
 
 
 def send(chat_id, text, markup=None):
-    p = {"chat_id": chat_id, "text": str(text)[:4000]}
+    p = {
+        "chat_id": chat_id,
+        "text": str(text)[:4000]
+    }
+
     if markup:
         p["reply_markup"] = markup
+
     return tg("sendMessage", p)
 
 
 def answer(callback_id, text=""):
-    tg("answerCallbackQuery", {"callback_query_id": callback_id, "text": text})
+    tg(
+        "answerCallbackQuery",
+        {
+            "callback_query_id": callback_id,
+            "text": text
+        }
+    )
 
 
 def keyboard():
-    return {"keyboard": [
-        [{"text": "📥 Заявки"}, {"text": "📊 Статистика"}],
-        [{"text": "🏢 Компания"}, {"text": "⚙️ Настройки"}],
-        [{"text": "👥 Пользователи"}, {"text": "💳 Тарифы"}],
-        [{"text": "👤 Мой профиль"}, {"text": "❓ Помощь"}]], "resize_keyboard": True}
+    return {
+        "keyboard": [
+            [{"text": "📥 Заявки"}, {"text": "📊 Статистика"}],
+            [{"text": "🏢 Компания"}, {"text": "⚙️ Настройки"}],
+            [{"text": "👥 Пользователи"}, {"text": "💳 Тарифы"}],
+            [{"text": "👤 Мой профиль"}, {"text": "❓ Помощь"}]
+        ],
+        "resize_keyboard": True
+    }
 
 
 def ik(rows):
@@ -189,7 +353,11 @@ def ik(rows):
 
 def parse(text):
     p = text.split(maxsplit=1)
-    return p[0].split("@")[0].lower(), p[1].strip() if len(p) > 1 else ""
+
+    return (
+        p[0].split("@")[0].lower(),
+        p[1].strip() if len(p) > 1 else ""
+    )
 
 
 def integer(v):
@@ -204,62 +372,117 @@ def datefmt(v):
 
 
 def set_state(uid, state, data=None):
-    run("""INSERT INTO user_states(user_id,state,data,updated_at) VALUES(%s,%s,%s::jsonb,NOW())
-    ON CONFLICT(user_id) DO UPDATE SET state=EXCLUDED.state,data=EXCLUDED.data,updated_at=NOW()""",
-    (uid,state,json.dumps(data or {},ensure_ascii=False)))
+    run(
+        """INSERT INTO user_states(user_id,state,data,updated_at)
+        VALUES(%s,%s,%s::jsonb,NOW())
+        ON CONFLICT(user_id) DO UPDATE SET
+            state=EXCLUDED.state,
+            data=EXCLUDED.data,
+            updated_at=NOW()""",
+        (
+            uid,
+            state,
+            json.dumps(data or {}, ensure_ascii=False)
+        )
+    )
 
 
 def get_state(uid):
-    return one("SELECT state,data FROM user_states WHERE user_id=%s", (uid,))
+    return one(
+        "SELECT state,data FROM user_states WHERE user_id=%s",
+        (uid,)
+    )
 
 
 def clear_state(uid):
-    run("DELETE FROM user_states WHERE user_id=%s", (uid,))
+    run(
+        "DELETE FROM user_states WHERE user_id=%s",
+        (uid,)
+    )
 
 
 # ---------------- USER PROFILES / REGISTRATION ----------------
 
 def get_profile(uid):
-    return one("SELECT user_id,first_name FROM user_profiles WHERE user_id=%s", (uid,))
+    return one(
+        "SELECT user_id,first_name FROM user_profiles WHERE user_id=%s",
+        (uid,)
+    )
 
 
 def save_profile(uid, first_name):
-    run("""INSERT INTO user_profiles(user_id,first_name,updated_at)
-    VALUES(%s,%s,NOW()) ON CONFLICT(user_id) DO UPDATE
-    SET first_name=EXCLUDED.first_name,updated_at=NOW()""", (uid, first_name))
+    run(
+        """INSERT INTO user_profiles(user_id,first_name,updated_at)
+        VALUES(%s,%s,NOW())
+        ON CONFLICT(user_id) DO UPDATE
+        SET first_name=EXCLUDED.first_name,updated_at=NOW()""",
+        (uid, first_name)
+    )
 
 
 def ask_registration(chat_id, uid, editing=False):
-    set_state(uid, "registration_name", {"editing": editing})
+    set_state(
+        uid,
+        "registration_name",
+        {"editing": editing}
+    )
+
     if editing:
-        send(chat_id, "✏️ Введите новое имя (от 2 до 50 символов). Для отмены — /cancel.")
+        send(
+            chat_id,
+            "✏️ Введите новое имя (от 2 до 50 символов). Для отмены — /cancel."
+        )
     else:
-        send(chat_id,
-             "👋 Добро пожаловать в LEADPULSE!\n\n"
-             "Давайте познакомимся. Как вас зовут?\n"
-             "Введите имя, которым к вам обращаться.")
+        send(
+            chat_id,
+            "👋 Добро пожаловать в LEADPULSE!\n\n"
+            "Давайте познакомимся. Как вас зовут?\n"
+            "Введите имя, которым к вам обращаться."
+        )
 
 
 def profile_text(uid):
     p = get_profile(uid)
+
     if not p:
         return "Профиль ещё не создан."
-    return f"👤 Ваш профиль LEADPULSE\n\nИмя: {p['first_name']}\n\nИзменить имя: /editprofile"
+
+    return (
+        f"👤 Ваш профиль LEADPULSE\n\n"
+        f"Имя: {p['first_name']}\n\n"
+        f"Изменить имя: /editprofile"
+    )
 
 
 # ---------------- COMPANIES / SUBSCRIPTIONS ----------------
 
 def company_for(uid):
-    c = one("SELECT * FROM companies WHERE owner_id=%s ORDER BY id LIMIT 1", (uid,))
+    c = one(
+        "SELECT * FROM companies WHERE owner_id=%s ORDER BY id LIMIT 1",
+        (uid,)
+    )
+
     if c:
         return c, "owner"
-    c = one("""SELECT c.* FROM companies c JOIN employees e ON e.company_id=c.id
-    WHERE e.user_id=%s ORDER BY c.id LIMIT 1""", (uid,))
+
+    c = one(
+        """SELECT c.*
+        FROM companies c
+        JOIN employees e ON e.company_id=c.id
+        WHERE e.user_id=%s
+        ORDER BY c.id
+        LIMIT 1""",
+        (uid,)
+    )
+
     return (c, "employee") if c else (None, None)
 
 
 def company_code(code):
-    return one("SELECT * FROM companies WHERE invite_code=%s", (code,))
+    return one(
+        "SELECT * FROM companies WHERE invite_code=%s",
+        (code,)
+    )
 
 
 def company_url(c):
@@ -268,12 +491,28 @@ def company_url(c):
 
 def create_company(uid, name, desc="", phone=""):
     code = secrets.token_urlsafe(9)
+
     with db() as conn:
         with conn.cursor() as cur:
-            cur.execute("""INSERT INTO companies(name,description,phone,owner_id,invite_code)
-            VALUES(%s,%s,%s,%s,%s) RETURNING *""", (name,desc,phone,uid,code))
+            cur.execute(
+                """INSERT INTO companies(
+                    name,description,phone,owner_id,invite_code
+                )
+                VALUES(%s,%s,%s,%s,%s)
+                RETURNING *""",
+                (name, desc, phone, uid, code)
+            )
+
             c = cur.fetchone()
-            cur.execute("INSERT INTO subscriptions(company_id,plan_code,status) VALUES(%s,'free','active')", (c["id"],))
+
+            cur.execute(
+                """INSERT INTO subscriptions(
+                    company_id,plan_code,status
+                )
+                VALUES(%s,'free','active')""",
+                (c["id"],)
+            )
+
             return c
 
 
@@ -281,103 +520,255 @@ def subscription(company_id, cur=None):
     if cur is None:
         with db() as conn:
             with conn.cursor() as c:
-                return subscription(company_id,c)
-    cur.execute("""SELECT s.*,p.name AS plan_name,p.price_rub,p.monthly_lead_limit,p.employee_limit
-    FROM subscriptions s JOIN plans p ON p.code=s.plan_code WHERE s.company_id=%s FOR UPDATE OF s""",
-    (company_id,))
+                return subscription(company_id, c)
+
+    cur.execute(
+        """SELECT s.*,p.name AS plan_name,p.price_rub,
+                  p.monthly_lead_limit,p.employee_limit
+        FROM subscriptions s
+        JOIN plans p ON p.code=s.plan_code
+        WHERE s.company_id=%s
+        FOR UPDATE OF s""",
+        (company_id,)
+    )
+
     s = cur.fetchone()
+
     if not s:
-        cur.execute("INSERT INTO subscriptions(company_id,plan_code,status) VALUES(%s,'free','active') ON CONFLICT DO NOTHING",(company_id,))
-        cur.execute("""SELECT s.*,p.name AS plan_name,p.price_rub,p.monthly_lead_limit,p.employee_limit
-        FROM subscriptions s JOIN plans p ON p.code=s.plan_code WHERE s.company_id=%s FOR UPDATE OF s""",(company_id,))
+        cur.execute(
+            """INSERT INTO subscriptions(company_id,plan_code,status)
+            VALUES(%s,'free','active')
+            ON CONFLICT(company_id) DO NOTHING""",
+            (company_id,)
+        )
+
+        cur.execute(
+            """SELECT s.*,p.name AS plan_name,p.price_rub,
+                      p.monthly_lead_limit,p.employee_limit
+            FROM subscriptions s
+            JOIN plans p ON p.code=s.plan_code
+            WHERE s.company_id=%s
+            FOR UPDATE OF s""",
+            (company_id,)
+        )
+
         s = cur.fetchone()
-    if s and s["plan_code"] != "free" and s["ends_at"] and s["ends_at"] <= datetime.now(timezone.utc):
-        cur.execute("UPDATE subscriptions SET plan_code='free',status='active',starts_at=NOW(),ends_at=NULL,updated_at=NOW() WHERE company_id=%s",(company_id,))
-        cur.execute("""SELECT s.*,p.name AS plan_name,p.price_rub,p.monthly_lead_limit,p.employee_limit
-        FROM subscriptions s JOIN plans p ON p.code=s.plan_code WHERE s.company_id=%s""",(company_id,))
+
+    if (
+        s
+        and s["plan_code"] != "free"
+        and s["ends_at"]
+        and s["ends_at"] <= datetime.now(timezone.utc)
+    ):
+        cur.execute(
+            """UPDATE subscriptions
+            SET plan_code='free',
+                status='active',
+                starts_at=NOW(),
+                ends_at=NULL,
+                updated_at=NOW()
+            WHERE company_id=%s""",
+            (company_id,)
+        )
+
+        cur.execute(
+            """SELECT s.*,p.name AS plan_name,p.price_rub,
+                      p.monthly_lead_limit,p.employee_limit
+            FROM subscriptions s
+            JOIN plans p ON p.code=s.plan_code
+            WHERE s.company_id=%s""",
+            (company_id,)
+        )
+
         s = cur.fetchone()
+
     return s
 
 
 def usage(company_id):
-    return one("""SELECT COUNT(*) AS n FROM leads WHERE company_id=%s
-    AND created_at>=date_trunc('month',NOW()) AND created_at<date_trunc('month',NOW())+INTERVAL '1 month'""",(company_id,))["n"]
+    row = one(
+        """SELECT COUNT(*) AS n
+        FROM leads
+        WHERE company_id=%s
+          AND created_at>=date_trunc('month',NOW())
+          AND created_at<date_trunc('month',NOW())+INTERVAL '1 month'""",
+        (company_id,)
+    )
+
+    return row["n"]
 
 
 def user_count(company_id):
-    return one("SELECT COUNT(*)+1 AS n FROM employees WHERE company_id=%s",(company_id,))["n"]
+    return one(
+        "SELECT COUNT(*)+1 AS n FROM employees WHERE company_id=%s",
+        (company_id,)
+    )["n"]
 
 
 def subscription_text(company_id):
     s = subscription(company_id)
+
     if not s:
         return "Подписка не найдена."
-    limit = "∞" if s["monthly_lead_limit"] is None else s["monthly_lead_limit"]
-    until = datefmt(s["ends_at"]) if s["ends_at"] else "без срока (FREE)"
-    return (f"💳 Тариф: {s['plan_name']}\n💰 Стоимость: {s['price_rub']} ₽ / 30 дней\n"
-            f"📥 Заявки за месяц: {usage(company_id)} / {limit}\n"
-            f"👥 Пользователи: {user_count(company_id)} / {s['employee_limit']}\n"
-            f"📌 Статус: {s['status']}\n🗓 До: {until}")
+
+    limit = (
+        "∞"
+        if s["monthly_lead_limit"] is None
+        else s["monthly_lead_limit"]
+    )
+
+    until = (
+        datefmt(s["ends_at"])
+        if s["ends_at"]
+        else "без срока (FREE)"
+    )
+
+    return (
+        f"💳 Тариф: {s['plan_name']}\n"
+        f"💰 Стоимость: {s['price_rub']} ₽ / 30 дней\n"
+        f"📥 Заявки за месяц: {usage(company_id)} / {limit}\n"
+        f"👥 Пользователи: {user_count(company_id)} / {s['employee_limit']}\n"
+        f"📌 Статус: {s['status']}\n"
+        f"🗓 До: {until}"
+    )
 
 
 def company_text(c, role):
-    return (f"🏢 {c['name']}\n🆔 Компания №{c['id']}\n"
-            f"👤 Роль: {'Владелец' if role == 'owner' else 'Сотрудник'}\n"
-            f"📝 {c.get('description') or 'Описание не указано'}\n"
-            f"📞 {c.get('phone') or 'Телефон не указан'}\n\n🔗 Ссылка для заявок:\n{company_url(c)}")
+    return (
+        f"🏢 {c['name']}\n"
+        f"🆔 Компания №{c['id']}\n"
+        f"👤 Роль: {'Владелец' if role == 'owner' else 'Сотрудник'}\n"
+        f"📝 {c.get('description') or 'Описание не указано'}\n"
+        f"📞 {c.get('phone') or 'Телефон не указан'}\n\n"
+        f"🔗 Ссылка для заявок:\n{company_url(c)}"
+    )
 
 
 def notify(company_id, message):
-    c = one("SELECT owner_id FROM companies WHERE id=%s",(company_id,))
+    c = one(
+        "SELECT owner_id FROM companies WHERE id=%s",
+        (company_id,)
+    )
+
     if c:
         recipients = {c["owner_id"]}
-        recipients.update(x["user_id"] for x in all_rows("SELECT user_id FROM employees WHERE company_id=%s",(company_id,)))
+
+        recipients.update(
+            x["user_id"]
+            for x in all_rows(
+                "SELECT user_id FROM employees WHERE company_id=%s",
+                (company_id,)
+            )
+        )
+
         for uid in recipients:
-            send(uid,message)
+            send(uid, message)
 
 
 # ---------------- LEADS ----------------
 
 def lead_for(lead_id, company_id):
-    return one("SELECT * FROM leads WHERE id=%s AND company_id=%s",(lead_id,company_id))
+    return one(
+        "SELECT * FROM leads WHERE id=%s AND company_id=%s",
+        (lead_id, company_id)
+    )
 
 
 def create_lead(company_id, name, phone, request_text):
     with db() as conn:
         with conn.cursor() as cur:
-            s = subscription(company_id,cur)
-            cur.execute("""SELECT COUNT(*) AS n FROM leads WHERE company_id=%s
-            AND created_at>=date_trunc('month',NOW()) AND created_at<date_trunc('month',NOW())+INTERVAL '1 month'""",(company_id,))
+            cur.execute(
+                "SELECT pg_advisory_xact_lock(%s)",
+                (company_id,)
+            )
+
+            s = subscription(company_id, cur)
+
+            cur.execute(
+                """SELECT COUNT(*) AS n
+                FROM leads
+                WHERE company_id=%s
+                  AND created_at>=date_trunc('month',NOW())
+                  AND created_at<date_trunc('month',NOW())+INTERVAL '1 month'""",
+                (company_id,)
+            )
+
             used = cur.fetchone()["n"]
-            if s["monthly_lead_limit"] is not None and used >= s["monthly_lead_limit"]:
-                return None, f"Достигнут лимит заявок тарифа {s['plan_name']} ({used}/{s['monthly_lead_limit']})."
-            cur.execute("INSERT INTO leads(company_id,client_name,phone,request) VALUES(%s,%s,%s,%s) RETURNING *",
-                        (company_id,name,phone,request_text))
+
+            if (
+                s["monthly_lead_limit"] is not None
+                and used >= s["monthly_lead_limit"]
+            ):
+                return None, (
+                    f"Достигнут лимит заявок тарифа "
+                    f"{s['plan_name']} ({used}/{s['monthly_lead_limit']})."
+                )
+
+            cur.execute(
+                """INSERT INTO leads(
+                    company_id,client_name,phone,request
+                )
+                VALUES(%s,%s,%s,%s)
+                RETURNING *""",
+                (company_id, name, phone, request_text)
+            )
+
             return cur.fetchone(), None
 
 
 def lead_wizard(chat_id, uid, state, data, value):
     if state == "lead_name":
         if not 2 <= len(value) <= 100:
-            send(chat_id,"Имя должно содержать 2–100 символов."); return True
+            send(chat_id, "Имя должно содержать 2–100 символов.")
+            return True
+
         data["name"] = value
-        set_state(uid,"lead_phone",data); send(chat_id,"📞 Укажите номер телефона."); return True
+        set_state(uid, "lead_phone", data)
+        send(chat_id, "📞 Укажите номер телефона.")
+        return True
+
     if state == "lead_phone":
         if not 5 <= len(value) <= 40:
-            send(chat_id,"Проверьте номер телефона."); return True
+            send(chat_id, "Проверьте номер телефона.")
+            return True
+
         data["phone"] = value
-        set_state(uid,"lead_request",data); send(chat_id,"📝 Опишите, что вам требуется."); return True
+        set_state(uid, "lead_request", data)
+        send(chat_id, "📝 Опишите, что вам требуется.")
+        return True
+
     if state == "lead_request":
         if not 2 <= len(value) <= 2000:
-            send(chat_id,"Опишите запрос (2–2000 символов)."); return True
-        lead, err = create_lead(data["company_id"],data["name"],data["phone"],value)
+            send(chat_id, "Опишите запрос (2–2000 символов).")
+            return True
+
+        lead, err = create_lead(
+            data["company_id"],
+            data["name"],
+            data["phone"],
+            value
+        )
+
         clear_state(uid)
+
         if err:
-            send(chat_id,"⚠️ "+err); return True
-        send(chat_id,"✅ Заявка отправлена компании.")
-        notify(data["company_id"],f"🔔 Новая заявка №{lead['id']}\n👤 {lead['client_name']}\n📞 {lead['phone']}\n📝 {lead['request']}")
+            send(chat_id, "⚠️ " + err)
+            return True
+
+        send(chat_id, "✅ Заявка отправлена компании.")
+
+        notify(
+            data["company_id"],
+            f"🔔 Новая заявка №{lead['id']}\n"
+            f"👤 {lead['client_name']}\n"
+            f"📞 {lead['phone']}\n"
+            f"📝 {lead['request']}"
+        )
+
         return True
+
     return False
+
 
 # ---------------- PROMO CODES / DISCOUNTS ----------------
 
@@ -388,6 +779,7 @@ def get_discount(plan_code):
            WHERE plan_code=%s""",
         (plan_code,)
     )
+
     return int(row["discount_percent"]) if row else 0
 
 
@@ -402,7 +794,10 @@ def get_promo(code, plan_code):
              AND plan_code=%s
              AND is_active=TRUE
              AND (expires_at IS NULL OR expires_at>NOW())
-             AND (max_uses IS NULL OR uses_count + reserved_uses < max_uses)""",
+             AND (
+                 max_uses IS NULL
+                 OR uses_count + reserved_uses < max_uses
+             )""",
         (code, plan_code)
     )
 
@@ -422,7 +817,6 @@ def calculate_price(plan_code, promo=None):
         if promo_row else 0
     )
 
-    # Скидки не суммируются.
     final_discount = max(discount, promo_percent)
 
     amount = max(
@@ -446,11 +840,15 @@ def apply_promo(chat_id, uid, code):
         return
 
     promo = one(
-        """SELECT * FROM promo_codes
+        """SELECT *
+           FROM promo_codes
            WHERE UPPER(code)=UPPER(%s)
              AND is_active=TRUE
              AND (expires_at IS NULL OR expires_at>NOW())
-             AND (max_uses IS NULL OR uses_count + reserved_uses < max_uses)""",
+             AND (
+                 max_uses IS NULL
+                 OR uses_count + reserved_uses < max_uses
+             )""",
         (code,)
     )
 
@@ -471,208 +869,80 @@ def apply_promo(chat_id, uid, code):
         f"Для покупки используй:\n"
         f"/buy {promo['plan_code']}"
     )
-    
-# ---------------- PAYMENTS ----------------
+    # ---------------- PAYMENTS ----------------
 
 def plans_text():
-    return ("💳 Тарифы LEADPULSE\n\n🆓 FREE — 0 ₽: 20 заявок, 1 пользователь\n"
-            "🚀 START — 199 ₽ / 120 ⭐: 100 заявок, 3 пользователя\n"
-            "⚡ PRO — 499 ₽ / 300 ⭐: 500 заявок, 10 пользователей\n"
-            "🏢 BUSINESS — 999 ₽ / 600 ⭐: безлимит заявок, 30 пользователей\n\n"
-            "Оплата Telegram Stars. Срок подписки — 30 дней.")
+    lines = [
+        "💳 Тарифы LEADPULSE",
+        "",
+        "Выберите подходящий тариф:",
+        ""
+    ]
+
+    for code, p in PLANS.items():
+        if code == "free":
+            lines.append(
+                f"🆓 {p['name']} — бесплатно\n"
+                f"📥 Заявки: {p['leads']}\n"
+                f"👥 Пользователи: {p['users']}"
+            )
+        else:
+            lines.append(
+                f"🔹 {p['name']}\n"
+                f"💰 {p['rub']} ₽ / 30 дней\n"
+                f"⭐ {p['stars']} Stars\n"
+                f"📥 Заявки: {p['leads'] if p['leads'] is not None else '∞'}\n"
+                f"👥 Пользователи: {p['users']}"
+            )
+
+        lines.append("")
+
+    return "\n".join(lines)
 
 
 def plans_markup():
-    return ik([[{"text":"🚀 START — 120 ⭐","callback_data":"buy_start"}],
-               [{"text":"⚡ PRO — 300 ⭐","callback_data":"buy_pro"}],
-               [{"text":"🏢 BUSINESS — 600 ⭐","callback_data":"buy_business"}],
-               [{"text":"📊 Моя подписка","callback_data":"my_subscription"}]])
+    rows = []
 
+    for code, p in PLANS.items():
+        if code == "free":
+            continue
 
-
-def invoice(chat_id, company, code):
-    expire_pending_payments()
-    p = PLANS.get(code)
-
-    if not p or code == "free":
-        send(chat_id, "Неизвестный тариф.")
-        return
-
-    s = subscription(company["id"])
-
-    if (
-        s and s["plan_code"] == code
-        and s["ends_at"]
-        and s["ends_at"] > datetime.now(timezone.utc)
-    ):
-        send(chat_id, "Этот тариф уже активен.")
-        return
-
-    state = get_state(company["owner_id"])
-    promo_code = None
-
-    if state and state["state"] == "promo_applied":
-        data = state["data"] or {}
-
-        if data.get("plan_code") == code:
-            promo_code = data.get("code")
-
-    pricing = calculate_price(code, promo_code)
-
-    if not pricing:
-        send(chat_id, "Не удалось рассчитать стоимость.")
-        return
-
-    promo_row = pricing["promo"]
-    promo_id = promo_row["id"] if promo_row else None
-
-    duration_days = (
-        int(promo_row["duration_days"] or 30)
-        if promo_row else 30
-    )
-    duration_days = max(1, min(duration_days, 3650))
-
-    payload = f"lp:{company['id']}:{code}:{secrets.token_urlsafe(12)}"
-
-    raw = {
-        "owner_id": company["owner_id"],
-        "base_amount_stars": pricing["base"],
-        "discount_percent": pricing["discount"],
-        "promo_code": promo_code,
-        "promo_code_id": promo_id,
-        "duration_days": duration_days,
-        "promo_reserved": bool(promo_id)
-    }
-
-    try:
-        with db() as conn:
-            with conn.cursor() as cur:
-
-                # Резервируем использование промокода.
-                if promo_id:
-                    cur.execute(
-                        """UPDATE promo_codes
-                           SET reserved_uses = reserved_uses + 1
-                           WHERE id = %s
-                             AND plan_code = %s
-                             AND is_active = TRUE
-                             AND (expires_at IS NULL OR expires_at > NOW())
-                             AND (
-                                 max_uses IS NULL
-                                 OR uses_count + reserved_uses < max_uses
-                             )
-                           RETURNING id""",
-                        (promo_id, code)
-                    )
-
-                    if not cur.fetchone():
-                        send(
-                            chat_id,
-                            "❌ Лимит использований промокода уже исчерпан."
-                        )
-                        return
-
-                # Создаём платёж в той же транзакции.
-                cur.execute(
-                    """INSERT INTO payments(
-                        company_id,plan_code,provider,idempotency_key,
-                        amount_rub,amount_stars,currency,status,raw_payload
-                    )
-                    VALUES(
-                        %s,%s,'telegram_stars',%s,%s,%s,
-                        'XTR','pending',%s::jsonb
-                    )""",
-                    (
-                        company["id"],
-                        code,
-                        payload,
-                        p["rub"],
-                        pricing["amount"],
-                        json.dumps(raw, ensure_ascii=False)
-                    )
-                )
-
-    except Exception:
-        log.exception("Payment record creation failed")
-        send(chat_id, "Не удалось создать счёт.")
-        return
-
-    description = f"Подписка на {duration_days} дней: {p['name']}"
-
-    if pricing["discount"]:
-        description += f". Скидка {pricing['discount']}%"
-
-    try:
-        result = tg(
-            "sendInvoice",
+        rows.append([
             {
-                "chat_id": chat_id,
-                "title": f"LEADPULSE — {p['name']}",
-                "description": description,
-                "payload": payload,
-                "provider_token": "",
-                "currency": "XTR",
-                "prices": [{
-                    "label": f"{p['name']} на {duration_days} дней",
-                    "amount": pricing["amount"]
-                }]
+                "text": f"{p['name']} — {p['stars']} ⭐",
+                "callback_data": f"buy_{code}"
             }
-        )
-    except Exception:
-        log.exception("Telegram invoice request failed")
+        ])
 
-        # Результат неизвестен: не освобождаем резерв,
-        # поскольку Telegram мог успеть создать счёт.
-        send(
-            chat_id,
-            "⚠️ Не удалось подтвердить создание счёта.\n\n"
-            "Возможно, Telegram уже получил запрос. "
-            "Не создавайте повторный счёт прямо сейчас. "
-            "Резерв промокода будет сохранён до завершения "
-            "срока ожидания."
-        )
+    return ik(rows)
+
+
+def reserve_promo(cur, promo_id):
+    cur.execute(
+        """UPDATE promo_codes
+           SET reserved_uses=reserved_uses+1
+           WHERE id=%s
+             AND is_active=TRUE
+             AND (
+                 max_uses IS NULL
+                 OR uses_count + reserved_uses < max_uses
+             )
+           RETURNING id""",
+        (promo_id,)
+    )
+
+    return cur.fetchone() is not None
+
+
+def release_promo(cur, promo_id):
+    if not promo_id:
         return
 
-    if not result.get("ok"):
-        try:
-            with db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """UPDATE payments
-                           SET status='failed'
-                           WHERE idempotency_key=%s
-                             AND status='pending'""",
-                        (payload,)
-                    )
-
-                    if cur.rowcount == 1 and promo_id:
-                        cur.execute(
-                            """UPDATE promo_codes
-                               SET reserved_uses = GREATEST(reserved_uses - 1, 0)
-                               WHERE id = %s""",
-                            (promo_id,)
-                        )
-
-        except Exception:
-            log.exception("Failed to release promo reservation")
-
-        send(
-            chat_id,
-            "Telegram не смог выставить счёт. Попробуйте позже."
-        )
-        return
-
-    if promo_code:
-        clear_state(company["owner_id"])
-
-    send(
-        chat_id,
-        f"💳 Счёт создан!\n\n"
-        f"Тариф: {p['name']}\n"
-        f"Срок: {duration_days} дней\n"
-        f"Обычная стоимость: {pricing['base']} ⭐\n"
-        f"Скидка: {pricing['discount']}%\n"
-        f"К оплате: {pricing['amount']} ⭐"
+    cur.execute(
+        """UPDATE promo_codes
+           SET reserved_uses=GREATEST(reserved_uses-1,0)
+           WHERE id=%s""",
+        (promo_id,)
     )
 
 
@@ -680,686 +950,1303 @@ def expire_pending_payments():
     with db() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                """SELECT id, raw_payload
+                """SELECT id,raw_payload
                    FROM payments
-                   WHERE status = 'pending'
-                     AND created_at <= NOW() - INTERVAL '24 hours'
+                   WHERE status='pending'
+                     AND created_at<NOW()-INTERVAL '30 minutes'
+                     AND (
+                         prechecked_at IS NULL
+                         OR prechecked_at<NOW()-INTERVAL '30 minutes'
+                     )
                    FOR UPDATE"""
             )
+            rows = cur.fetchall()
 
-            expired = cur.fetchall()
+            for p in rows:
+                raw = p.get("raw_payload") or {}
+                promo_id = raw.get("promo_id")
 
-            for payment in expired:
-                raw = payment.get("raw_payload") or {}
-
-                if isinstance(raw, str):
-                    raw = json.loads(raw)
+                release_promo(cur, promo_id)
 
                 cur.execute(
                     """UPDATE payments
-                       SET status = 'failed'
-                       WHERE id = %s AND status = 'pending'""",
+                       SET status='expired'
+                       WHERE id=%s AND status='pending'""",
+                    (p["id"],)
+                )
+
+
+def invoice(chat_id, company, code):
+    expire_pending_payments()
+
+    plan = PLANS.get(code)
+
+    if not plan or code == "free":
+        send(chat_id, "❌ Неизвестный тариф.")
+        return
+
+    uid = int(chat_id)
+
+    if int(company["owner_id"]) != uid:
+        send(chat_id, "❌ Только владелец компании может оплатить тариф.")
+        return
+
+    promo_state = get_state(uid)
+    promo_code = None
+
+    if (
+        promo_state
+        and promo_state["state"] == "promo_applied"
+        and promo_state["data"].get("plan_code") == code
+    ):
+        promo_code = promo_state["data"].get("code")
+
+    with db() as conn:
+        with conn.cursor() as cur:
+            promo = None
+            promo_id = None
+
+            if promo_code:
+                cur.execute(
+                    """SELECT *
+                       FROM promo_codes
+                       WHERE UPPER(code)=UPPER(%s)
+                         AND plan_code=%s
+                         AND is_active=TRUE
+                         AND (expires_at IS NULL OR expires_at>NOW())
+                       FOR UPDATE""",
+                    (promo_code, code)
+                )
+
+                promo = cur.fetchone()
+
+                if not promo:
+                    send(chat_id, "❌ Промокод больше недоступен.")
+                    return
+
+                if not reserve_promo(cur, promo["id"]):
+                    send(chat_id, "❌ Лимит использований промокода исчерпан.")
+                    return
+
+                promo_id = promo["id"]
+
+            discount = get_discount(code)
+
+            promo_discount = (
+                int(promo["discount_percent"])
+                if promo else 0
+            )
+
+            final_discount = max(discount, promo_discount)
+
+            amount = max(
+                1,
+                round(plan["stars"] * (100 - final_discount) / 100)
+            )
+
+            key = secrets.token_urlsafe(24)
+
+            raw = {
+                "owner_id": uid,
+                "company_id": company["id"],
+                "plan_code": code,
+                "promo_id": promo_id,
+                "promo_code": promo_code
+            }
+
+            cur.execute(
+                """INSERT INTO payments(
+                    company_id,plan_code,provider,idempotency_key,
+                    amount_rub,amount_stars,currency,status,raw_payload
+                )
+                VALUES(
+                    %s,%s,'telegram_stars',%s,%s,%s,'XTR','pending',%s::jsonb
+                )
+                RETURNING id""",
+                (
+                    company["id"],
+                    code,
+                    key,
+                    plan["rub"],
+                    amount,
+                    json.dumps(raw, ensure_ascii=False)
+                )
+            )
+
+            payment = cur.fetchone()
+
+    payload = {
+        "chat_id": chat_id,
+        "title": f"LEADPULSE — {plan['name']}",
+        "description": (
+            f"Подписка {plan['name']} на 30 дней."
+            + (
+                f" Скидка {final_discount}%."
+                if final_discount else ""
+            )
+        ),
+        "payload": key,
+        "provider_token": "",
+        "currency": "XTR",
+        "prices": [
+            {
+                "label": f"{plan['name']} — 30 дней",
+                "amount": amount
+            }
+        ]
+    }
+
+    result = tg("sendInvoice", payload)
+
+    if not result.get("ok"):
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT raw_payload
+                       FROM payments
+                       WHERE id=%s AND status='pending'
+                       FOR UPDATE""",
                     (payment["id"],)
                 )
 
-                if cur.rowcount == 1 and raw.get("promo_reserved"):
-                    promo_id = raw.get("promo_code_id")
+                row = cur.fetchone()
 
-                    if promo_id:
-                        cur.execute(
-                            """UPDATE promo_codes
-                               SET reserved_uses = GREATEST(reserved_uses - 1, 0)
-                               WHERE id = %s""",
-                            (promo_id,)
-                        )
+                if row:
+                    release_promo(
+                        cur,
+                        (row["raw_payload"] or {}).get("promo_id")
+                    )
+
+                cur.execute(
+                    """UPDATE payments
+                       SET status='failed'
+                       WHERE id=%s AND status='pending'""",
+                    (payment["id"],)
+                )
+
+        send(chat_id, "❌ Не удалось создать счёт. Попробуйте позже.")
+        return
+
+    send(
+        chat_id,
+        f"🧾 Счёт на оплату тарифа {plan['name']} создан.\n"
+        f"Стоимость: {amount} ⭐"
+    )
+
+
 
 
 def precheckout(q):
-    try:
-        expire_pending_payments()
+    query_id = q.get("id")
+    uid = q.get("from", {}).get("id")
+    payload = q.get("invoice_payload")
+    currency = q.get("currency")
+    total_amount = q.get("total_amount")
 
-        p = one(
-            """SELECT * FROM payments
-               WHERE idempotency_key = %s
-                 AND status = 'pending'
-                 AND created_at > NOW() - INTERVAL '24 hours'""",
-            (q.get("invoice_payload", ""),)
-        )
+    if not query_id:
+        return
 
-        ok = bool(
-            p
-            and q.get("currency") == "XTR"
-            and q.get("total_amount") == p["amount_stars"]
-        )
+    error = None
 
-        payload = {
-            "pre_checkout_query_id": q["id"],
-            "ok": ok
-        }
+    if not uid or not payload:
+        error = "Некорректные данные платежа."
 
-        if not ok:
-            payload["error_message"] = (
-                "Счёт недействителен или просрочен. "
-                "Создайте новый через /plans."
-            )
+    else:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT *,
+                              (created_at < NOW() - INTERVAL '30 minutes')
+                              AS is_expired
+                       FROM payments
+                       WHERE idempotency_key=%s
+                       FOR UPDATE""",
+                    (payload,)
+                )
 
-        tg("answerPreCheckoutQuery", payload)
+                payment = cur.fetchone()
 
-    except Exception:
-        log.exception("Pre-checkout validation failed")
+                if not payment or payment["status"] != "pending":
+                    error = "Счёт не найден или уже недействителен."
+
+                elif payment["is_expired"]:
+                    raw = payment.get("raw_payload") or {}
+
+                    release_promo(
+                        cur,
+                        raw.get("promo_id")
+                    )
+
+                    cur.execute(
+                        """UPDATE payments
+                           SET status='expired'
+                           WHERE id=%s AND status='pending'""",
+                        (payment["id"],)
+                    )
+
+                    error = "Срок действия счёта истёк."
+
+                else:
+                    raw = payment.get("raw_payload") or {}
+
+                    if int(raw.get("owner_id", 0)) != int(uid):
+                        error = "Этот счёт принадлежит другому пользователю."
+
+                    elif currency != "XTR":
+                        error = "Неверная валюта платежа."
+
+                    elif int(total_amount or 0) != int(payment["amount_stars"]):
+                        error = "Сумма платежа не совпадает."
+
+                    else:
+                        cur.execute(
+                            """UPDATE payments
+                               SET prechecked_at=COALESCE(prechecked_at,NOW())
+                               WHERE id=%s AND status='pending'""",
+                            (payment["id"],)
+                        )
+
+    if error:
         tg(
             "answerPreCheckoutQuery",
             {
-                "pre_checkout_query_id": q["id"],
+                "pre_checkout_query_id": query_id,
                 "ok": False,
-                "error_message": "Ошибка проверки счёта. Попробуйте позже."
+                "error_message": error
             }
         )
+        return
+
+    tg(
+        "answerPreCheckoutQuery",
+        {
+            "pre_checkout_query_id": query_id,
+            "ok": True
+        }
+    )
 
 
 def successful_payment(message):
     sp = message.get("successful_payment") or {}
-    payload = sp.get("invoice_payload")
+
+    uid = message.get("from", {}).get("id")
     charge = sp.get("telegram_payment_charge_id")
+    payload = sp.get("invoice_payload")
+    currency = sp.get("currency")
+    total_amount = sp.get("total_amount")
 
-    if not payload or not charge:
-        log.error("Successful payment missing identifiers")
-        return
+    if not uid or not charge or not payload:
+        log.warning("Incomplete successful payment payload")
+        return False
 
-    chat_id = message.get("chat", {}).get("id")
-    company_id = None
-    activated = False
-    duration_days = 30
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT *
+                   FROM payments
+                   WHERE idempotency_key=%s
+                   FOR UPDATE""",
+                (payload,)
+            )
 
-    try:
-        with db() as conn:
-            with conn.cursor() as cur:
-                                cur.execute(
-                    "SELECT * FROM payments WHERE idempotency_key=%s FOR UPDATE",
-                    (payload,)
+            p = cur.fetchone()
+
+            if not p:
+                log.warning("Payment not found: %s", payload)
+                return False
+
+            raw = p.get("raw_payload") or {}
+
+            if int(raw.get("owner_id", 0)) != int(uid):
+                log.warning("Payment owner mismatch: payment=%s", p["id"])
+                return False
+
+            if p["status"] == "paid":
+                if p["provider_payment_id"] == charge:
+                    return True
+
+                log.warning(
+                    "Payment already paid with another charge: payment=%s",
+                    p["id"]
                 )
-                p = cur.fetchone()
+                return False
 
-                if not p:
-                    log.error(
-                        "Payment not found. Payload: %s",
-                        payload
-                    )
-                    return
+            if p["status"] not in ("pending", "expired"):
+                log.warning(
+                    "Payment has invalid status: payment=%s status=%s",
+                    p["id"],
+                    p["status"]
+                )
+                return False
 
-                if p["status"] == "succeeded":
-                    log.info(
-                        "Duplicate successful payment ignored. Payment ID: %s",
-                        p["id"]
-                    )
-                    return
+            if currency != "XTR":
+                log.warning("Invalid payment currency: %s", currency)
+                return False
 
-                if p["status"] != "pending":
-                    return
+            if int(total_amount or 0) != int(p["amount_stars"]):
+                log.warning("Payment amount mismatch: %s", p["id"])
+                return False
 
-                if (
-                    sp.get("currency") != "XTR"
-                    or sp.get("total_amount") != p["amount_stars"]
-                ):
-                    cur.execute(
-                        "UPDATE payments SET status='review' WHERE id=%s",
-                        (p["id"],)
-                    )
-                    return
+            cur.execute(
+                """SELECT id
+                   FROM payments
+                   WHERE provider_payment_id=%s
+                     AND id<>%s""",
+                (charge, p["id"])
+            )
 
+            if cur.fetchone():
+                log.warning("Duplicate Telegram charge: %s", charge)
+                return False
+
+            cur.execute(
+                """INSERT INTO payment_events(
+                    provider,provider_event_id,payment_id,
+                    event_type,payload,processed_at
+                )
+                VALUES(
+                    'telegram_stars',%s,%s,
+                    'successful_payment',%s::jsonb,NOW()
+                )
+                ON CONFLICT(provider,provider_event_id)
+                DO NOTHING
+                RETURNING id""",
+                (
+                    charge,
+                    p["id"],
+                    json.dumps(sp, ensure_ascii=False)
+                )
+            )
+
+            event = cur.fetchone()
+
+            if not event:
+                log.warning("Duplicate payment event: %s", charge)
+                return False
+
+            cur.execute(
+                """UPDATE payments
+                   SET status='paid',
+                       provider_payment_id=%s,
+                       paid_at=NOW()
+                   WHERE id=%s AND status IN ('pending', 'expired')
+                   RETURNING id""",
+                (charge, p["id"])
+            )
+
+            updated = cur.fetchone()
+
+            if not updated:
+                raise RuntimeError(
+                    f"Payment status update failed: {p['id']}"
+                )
+
+            promo_id = raw.get("promo_id")
+
+            if promo_id:
                 cur.execute(
-                    """SELECT id
-                       FROM payments
-                       WHERE provider_payment_id = %s
-                         AND id != %s
-                       LIMIT 1
-                       FOR UPDATE""",
-                    (charge, p["id"])
+                    """UPDATE promo_codes
+                       SET reserved_uses=GREATEST(reserved_uses-1,0),
+                           uses_count=uses_count+1
+                       WHERE id=%s""",
+                    (promo_id,)
                 )
 
-                duplicate_charge = cur.fetchone()
+            company_id = p["company_id"]
+            plan_code = p["plan_code"]
 
-                if duplicate_charge:
-                    log.critical(
-                        "Duplicate Telegram charge ID detected. "
-                        "Payment ID: %s, existing payment ID: %s",
-                        p["id"],
-                        duplicate_charge["id"]
-                    )
+            cur.execute(
+                """SELECT *
+                   FROM subscriptions
+                   WHERE company_id=%s
+                   FOR UPDATE""",
+                (company_id,)
+            )
 
-                    cur.execute(
-                        """UPDATE payments
-                           SET status = 'review'
-                           WHERE id = %s""",
-                        (p["id"],)
-                    )
-                    return
-                    
-                raw = p.get("raw_payload") or {}
+            sub = cur.fetchone()
 
-                if isinstance(raw, str):
-                    raw = json.loads(raw)
-
-                duration_days = int(raw.get("duration_days") or 30)
-                duration_days = max(1, min(duration_days, 3650))
-
-                company_id = p["company_id"]
-                code = p["plan_code"]
-                
-                   cur.execute(
-                    """INSERT INTO payment_events(
-                           provider,provider_event_id,payment_id,
-                           event_type,payload,processed_at
-                       )
-                       VALUES(
-                           'telegram_stars',%s,%s,
-                           'successful_payment',%s::jsonb,NOW()
-                       )
-                       ON CONFLICT(provider,provider_event_id)
-                       DO NOTHING
-                       RETURNING id""",
-                    (
-                        charge,
-                        p["id"],
-                        json.dumps(sp, ensure_ascii=False)
-                    )
-                )
-
-                event = cur.fetchone()
-
-                if not event:
-                    log.critical(
-                        "Duplicate payment event detected. "
-                        "Payment ID: %s, charge: %s",
-                        p["id"],
-                        charge
-                    )
-
-                    cur.execute(
-                        """UPDATE payments
-                           SET status = 'review'
-                           WHERE id = %s""",
-                        (p["id"],)
-                    )
-                    return
-
+            if (
+                sub
+                and sub["plan_code"] == plan_code
+                and sub["status"] == "active"
+                and sub["ends_at"]
+                and sub["ends_at"] > datetime.now(timezone.utc)
+            ):
                 cur.execute(
-                    """UPDATE payments
-                       SET status='succeeded',
-                           provider_payment_id=%s,
-                           paid_at=NOW()
-                       WHERE id=%s AND status='pending'""",
-                    (charge, p["id"])
+                    """UPDATE subscriptions
+                       SET ends_at=ends_at+INTERVAL '30 days',
+                           updated_at=NOW()
+                       WHERE company_id=%s""",
+                    (company_id,)
                 )
-
-                if cur.rowcount != 1:
-                    return
-
-                # Учитываем промокод только после успешной оплаты.
-                promo_id = raw.get("promo_code_id")
-
-                if promo_id:
-                    cur.execute(
-                        """UPDATE promo_codes
-                           SET uses_count = uses_count + 1,
-                               reserved_uses = reserved_uses - 1
-                           WHERE id = %s
-                             AND reserved_uses > 0
-                             AND (
-                                 max_uses IS NULL
-                                 OR uses_count < max_uses
-                             )
-                           RETURNING id""",
-                        (promo_id,)
-                    )
-
-                    promo_updated = cur.fetchone()
-
-                    if not promo_updated:
-                        log.critical(
-                            "Promo usage accounting failed. "
-                            "Payment ID: %s, promo ID: %s",
-                            p["id"],
-                            promo_id
-                        )
-
+            else:
                 cur.execute(
                     """INSERT INTO subscriptions(
-                           company_id,plan_code,status,
-                           starts_at,ends_at,updated_at
-                       )
-                       VALUES(
-                           %s,%s,'active',
-                           NOW(),
-                           NOW() + (%s * INTERVAL '1 day'),
-                           NOW()
-                       )
-                       ON CONFLICT(company_id) DO UPDATE SET
-                           plan_code=EXCLUDED.plan_code,
-                           status='active',
-                           starts_at=NOW(),
-                           ends_at=EXCLUDED.ends_at,
-                           updated_at=NOW()""",
-                    (company_id, code, duration_days)
-                )
-
-                cur.execute(
-                    """INSERT INTO payment_events(
-                           provider,provider_event_id,payment_id,
-                           event_type,payload,processed_at
-                       )
-                       VALUES(
-                           'telegram_stars',%s,%s,
-                           'successful_payment',%s::jsonb,NOW()
-                       )
-                       ON CONFLICT(provider,provider_event_id)
-                       DO NOTHING""",
-                    (
-                        charge,
-                        p["id"],
-                        json.dumps(sp, ensure_ascii=False)
+                        company_id,plan_code,status,starts_at,ends_at,updated_at
                     )
+                    VALUES(
+                        %s,%s,'active',NOW(),NOW()+INTERVAL '30 days',NOW()
+                    )
+                    ON CONFLICT(company_id) DO UPDATE SET
+                        plan_code=EXCLUDED.plan_code,
+                        status='active',
+                        starts_at=NOW(),
+                        ends_at=NOW()+INTERVAL '30 days',
+                        updated_at=NOW()""",
+                    (company_id, plan_code)
                 )
 
-                activated = True
-
-    except Exception:
-        log.exception("Payment activation failed")
-
-        if chat_id:
-            send(
-                chat_id,
-                "Платёж получен, но активация не завершилась. "
-                "Напишите в поддержку; повторно не оплачивайте."
+            cur.execute(
+                """UPDATE payment_events
+                   SET processed_at=NOW()
+                   WHERE provider='telegram_stars'
+                     AND provider_event_id=%s""",
+                (charge,)
             )
-        return
 
-    if activated and chat_id:
+    send(
+        uid,
+        "✅ Оплата успешно прошла!\n\n"
+        f"Ваш тариф {PLANS[plan_code]['name']} активирован на 30 дней.\n"
+        "Спасибо, что пользуетесь LEADPULSE! 🚀"
+    )
+
+    return True
+
+
+# ---------------- SPAM PROTECTION ----------------
+
+def spam_allowed(uid):
+    if not uid:
+        return False
+
+    uid = str(uid)
+
+    if uid in ADMIN_IDS or uid in DEV_IDS:
+        return True
+
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO user_rate_limits(
+                    user_id,window_started_at,message_count
+                )
+                VALUES(%s,NOW(),1)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    window_started_at=CASE
+                        WHEN user_rate_limits.window_started_at
+                             < NOW()-INTERVAL '10 seconds'
+                        THEN NOW()
+                        ELSE user_rate_limits.window_started_at
+                    END,
+                    message_count=CASE
+                        WHEN user_rate_limits.window_started_at
+                             < NOW()-INTERVAL '10 seconds'
+                        THEN 1
+                        ELSE user_rate_limits.message_count+1
+                    END
+                RETURNING message_count,window_started_at""",
+                (int(uid),)
+            )
+
+            row = cur.fetchone()
+
+            if row["message_count"] > 8:
+                return False
+
+            return True
+            # ---------------- MESSAGE WIZARDS ----------------
+
+def message_wizard(chat_id, uid, text):
+    state_data = get_state(uid)
+
+    if not state_data:
+        return False
+
+    state = state_data["state"]
+    data = state_data["data"] or {}
+
+    if state == "registration_name":
+        name = text.strip()
+
+        if not 2 <= len(name) <= 50:
+            send(chat_id, "Имя должно содержать от 2 до 50 символов.")
+            return True
+
+        save_profile(uid, name)
+        clear_state(uid)
+
         send(
             chat_id,
-            f"🎉 Оплата прошла!\n"
-            f"Тариф активирован на {duration_days} дней.\n\n"
-            + subscription_text(company_id),
+            f"✅ Приятно познакомиться, {name}!\n\n"
+            "Теперь можно создать компанию или присоединиться к существующей.",
+            keyboard()
+        )
+        return True
+
+    if state.startswith("lead_"):
+        return lead_wizard(chat_id, uid, state, data, text)
+
+    if state == "company_name":
+        name = text.strip()
+
+        if not 2 <= len(name) <= 100:
+            send(chat_id, "Название должно содержать от 2 до 100 символов.")
+            return True
+
+        data["name"] = name
+        set_state(uid, "company_description", data)
+        send(chat_id, "📝 Введите описание компании или отправьте —")
+        return True
+
+    if state == "company_description":
+        data["description"] = "" if text.strip() == "—" else text.strip()
+
+        if len(data["description"]) > 500:
+            send(chat_id, "Описание не должно превышать 500 символов.")
+            return True
+
+        set_state(uid, "company_phone", data)
+        send(chat_id, "📞 Введите телефон компании или отправьте —")
+        return True
+
+    if state == "company_phone":
+        phone = "" if text.strip() == "—" else text.strip()
+
+        if len(phone) > 40:
+            send(chat_id, "Телефон слишком длинный.")
+            return True
+
+        c = create_company(
+            uid,
+            data["name"],
+            data["description"],
+            phone
+        )
+
+        clear_state(uid)
+
+        send(
+            chat_id,
+            "🎉 Компания успешно создана!\n\n"
+            + company_text(c, "owner"),
+            keyboard()
+        )
+        return True
+
+    if state == "promo_applied":
+        send(
+            chat_id,
+            "Промокод уже применён. Для покупки используйте /buy "
+            + data.get("plan_code", "start")
+        )
+        return True
+
+    return False
+
+
+# ---------------- LEAD ACTIONS ----------------
+
+def lead_details(lead, company_id):
+    return (
+        f"📥 Заявка №{lead['id']}\n\n"
+        f"👤 Клиент: {lead['client_name']}\n"
+        f"📞 Телефон: {lead['phone']}\n"
+        f"📝 Запрос: {lead['request']}\n"
+        f"📌 Статус: {STATUSES.get(lead['status'], lead['status'])}\n"
+        f"⚡ Приоритет: {PRIORITIES.get(lead['priority'], lead['priority'])}\n"
+        f"🗒 Комментарий: {lead.get('note') or '—'}\n"
+        f"📅 Создана: {datefmt(lead['created_at'])}"
+    )
+
+
+def leads_markup(company_id, status=None):
+    if status:
+        rows = all_rows(
+            """SELECT id,client_name,status
+               FROM leads
+               WHERE company_id=%s AND status=%s
+               ORDER BY created_at DESC
+               LIMIT 10""",
+            (company_id, status)
+        )
+    else:
+        rows = all_rows(
+            """SELECT id,client_name,status
+               FROM leads
+               WHERE company_id=%s
+               ORDER BY created_at DESC
+               LIMIT 10""",
+            (company_id,)
+        )
+
+    buttons = []
+
+    for lead in rows:
+        buttons.append([
+            {
+                "text": f"#{lead['id']} — {lead['client_name'][:25]}",
+                "callback_data": f"lead_{lead['id']}"
+            }
+        ])
+
+    return ik(buttons)
+
+
+def show_leads(chat_id, company_id, status=None):
+    rows = all_rows(
+        """SELECT *
+           FROM leads
+           WHERE company_id=%s
+             AND (%s IS NULL OR status=%s)
+           ORDER BY created_at DESC
+           LIMIT 10""",
+        (company_id, status, status)
+    )
+
+    if not rows:
+        send(chat_id, "📭 Заявок пока нет.")
+        return
+
+    send(
+        chat_id,
+        "📥 Последние заявки:",
+        leads_markup(company_id, status)
+    )
+
+
+def stats_text(company_id):
+    total = one(
+        "SELECT COUNT(*) AS n FROM leads WHERE company_id=%s",
+        (company_id,)
+    )["n"]
+
+    new = one(
+        """SELECT COUNT(*) AS n
+           FROM leads
+           WHERE company_id=%s AND status='new'""",
+        (company_id,)
+    )["n"]
+
+    progress = one(
+        """SELECT COUNT(*) AS n
+           FROM leads
+           WHERE company_id=%s AND status='in_progress'""",
+        (company_id,)
+    )["n"]
+
+    closed = one(
+        """SELECT COUNT(*) AS n
+           FROM leads
+           WHERE company_id=%s AND status='closed'""",
+        (company_id,)
+    )["n"]
+
+    month = usage(company_id)
+
+    return (
+        "📊 Статистика компании\n\n"
+        f"📥 Всего заявок: {total}\n"
+        f"🆕 Новые: {new}\n"
+        f"🔄 В работе: {progress}\n"
+        f"✅ Закрытые: {closed}\n\n"
+        f"📅 За текущий месяц: {month}"
+    )
+
+
+# ---------------- EMPLOYEES ----------------
+
+def employees_text(company_id):
+    c = one(
+        "SELECT owner_id FROM companies WHERE id=%s",
+        (company_id,)
+    )
+
+    employees = all_rows(
+        """SELECT user_id,created_at
+           FROM employees
+           WHERE company_id=%s
+           ORDER BY created_at""",
+        (company_id,)
+    )
+
+    lines = ["👥 Сотрудники компании", ""]
+
+    if c:
+        lines.append(f"👑 Владелец: {c['owner_id']}")
+
+    for i, employee in enumerate(employees, 1):
+        lines.append(
+            f"{i}. ID: {employee['user_id']}\n"
+            f"   Добавлен: {datefmt(employee['created_at'])}"
+        )
+
+    lines.append("")
+    lines.append("Для добавления сотрудника отправьте ему ссылку компании.")
+
+    return "\n".join(lines)
+
+
+# ---------------- ADMIN ----------------
+
+def is_admin(uid):
+    return str(uid) in ADMIN_IDS or str(uid) in DEV_IDS
+
+
+def admin_stats_text():
+    companies = one(
+        "SELECT COUNT(*) AS n FROM companies"
+    )["n"]
+
+    leads = one(
+        "SELECT COUNT(*) AS n FROM leads"
+    )["n"]
+
+    users = one(
+        "SELECT COUNT(*) AS n FROM user_profiles"
+    )["n"]
+
+    paid = one(
+        """SELECT COUNT(*) AS n
+           FROM payments
+           WHERE status='paid'"""
+    )["n"]
+
+    revenue = one(
+        """SELECT COALESCE(SUM(amount_rub),0) AS n
+           FROM payments
+           WHERE status='paid'"""
+    )["n"]
+
+    return (
+        "🛠 Административная статистика\n\n"
+        f"🏢 Компаний: {companies}\n"
+        f"👤 Пользователей: {users}\n"
+        f"📥 Заявок: {leads}\n"
+        f"💳 Успешных платежей: {paid}\n"
+        f"💰 Оплачено по тарифам: {revenue} ₽"
+    )
+
+
+# ---------------- START / COMMANDS ----------------
+
+def start_user(chat_id, uid, args=""):
+    profile = get_profile(uid)
+
+    if not profile:
+        ask_registration(chat_id, uid)
+        return
+
+    if args:
+        c = company_code(args)
+
+        if not c:
+            send(chat_id, "❌ Ссылка приглашения недействительна.")
+            return
+
+        if c["owner_id"] == uid:
+            send(chat_id, "Это ваша собственная компания.")
+            return
+
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT id FROM employees
+                       WHERE company_id=%s AND user_id=%s""",
+                    (c["id"], uid)
+                )
+
+                if cur.fetchone():
+                    send(chat_id, "Вы уже состоите в этой компании.")
+                    return
+
+                s = subscription(c["id"], cur)
+
+                cur.execute(
+                    """SELECT COUNT(*) AS n
+                       FROM employees
+                       WHERE company_id=%s""",
+                    (c["id"],)
+                )
+
+                count = cur.fetchone()["n"] + 1
+
+                if count >= s["employee_limit"]:
+                    send(chat_id, "❌ Достигнут лимит пользователей тарифа.")
+                    return
+
+                cur.execute(
+                    """INSERT INTO employees(company_id,user_id)
+                       VALUES(%s,%s)
+                       ON CONFLICT(company_id,user_id) DO NOTHING""",
+                    (c["id"], uid)
+                )
+
+        send(
+            chat_id,
+            f"✅ Вы присоединились к компании «{c['name']}»!",
+            keyboard()
+        )
+        notify(c["id"], f"👤 Новый сотрудник присоединился: {uid}")
+        return
+
+    c, role = company_for(uid)
+
+    if c:
+        send(
+            chat_id,
+            f"Добро пожаловать в LEADPULSE!\n\n{company_text(c, role)}",
+            keyboard()
+        )
+    else:
+        send(
+            chat_id,
+            "Добро пожаловать в LEADPULSE! 🚀\n\n"
+            "У вас пока нет компании.\n"
+            "Создайте свою компанию командой /createcompany "
+            "или присоединитесь по пригласительной ссылке.",
             keyboard()
         )
 
 
-# ---------------- SPAM GUARD ----------------
+def handle_command(chat_id, uid, command, args):
+    if command == "/start":
+        start_user(chat_id, uid, args)
+        return
 
-def spam_allowed(uid):
-    if not uid or str(uid) in ADMIN_IDS:
-        return True
-    try:
-        with db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("""INSERT INTO user_rate_limits(user_id,window_started_at,message_count,blocked_until)
-                VALUES(%s,NOW(),1,NULL) ON CONFLICT(user_id) DO UPDATE SET
-                window_started_at=CASE WHEN user_rate_limits.blocked_until>NOW() THEN user_rate_limits.window_started_at
-                WHEN user_rate_limits.window_started_at<=NOW()-INTERVAL '10 seconds' THEN NOW()
-                ELSE user_rate_limits.window_started_at END,
-                message_count=CASE WHEN user_rate_limits.blocked_until>NOW() THEN user_rate_limits.message_count
-                WHEN user_rate_limits.window_started_at<=NOW()-INTERVAL '10 seconds' THEN 1
-                ELSE user_rate_limits.message_count+1 END,
-                blocked_until=CASE WHEN user_rate_limits.blocked_until>NOW() THEN user_rate_limits.blocked_until
-                WHEN user_rate_limits.window_started_at<=NOW()-INTERVAL '10 seconds' THEN NULL
-                WHEN user_rate_limits.message_count+1>12 THEN NOW()+INTERVAL '60 seconds'
-                ELSE NULL END RETURNING blocked_until,(blocked_until>NOW()) AS blocked""",(uid,))
-                return not bool(cur.fetchone()["blocked"])
-    except Exception:
-        log.exception("Rate limiter error")
-        return True
-
-
-# ---------------- COMPANY / MESSAGE WIZARDS ----------------
-
-def begin_company(chat_id, uid):
-    c, _ = company_for(uid)
-    if c:
-        send(chat_id,"У вас уже есть компания. Откройте /company.",keyboard()); return
-    set_state(uid,"company_name",{})
-    send(chat_id,"🏢 Как называется ваша компания?")
-
-
-def message_wizard(chat_id, uid, state, data, value):
-    if state == "registration_name":
-        name = " ".join(value.strip().split())
-        if value.startswith("/") or not 2 <= len(name) <= 50:
-            send(chat_id,"Имя должно содержать от 2 до 50 символов. Попробуйте ещё раз или /cancel.")
-            return True
-        save_profile(uid,name)
+    if command == "/cancel":
         clear_state(uid)
-        send(chat_id,f"🎉 Приятно познакомиться, {name}!\n\nПрофиль создан. Теперь можно пользоваться LEADPULSE.",keyboard())
-        return True
-    if state.startswith("lead_"):
-        return lead_wizard(chat_id,uid,state,data,value)
-    if state == "company_name":
-        if not 2 <= len(value) <= 80:
-            send(chat_id,"Название: от 2 до 80 символов."); return True
-        data["name"] = value
-        set_state(uid,"company_description",data); send(chat_id,"📝 Описание или /skip."); return True
-    if state == "company_description":
-        data["description"] = "" if value.lower() == "/skip" else value[:500]
-        set_state(uid,"company_phone",data); send(chat_id,"📞 Телефон или /skip."); return True
-    if state == "company_phone":
-        phone = "" if value.lower() == "/skip" else value[:40]
-        c = create_company(uid,data["name"],data.get("description",""),phone)
-        clear_state(uid)
-        p = get_profile(uid)
-        who = p["first_name"] if p else "!"
-        send(chat_id,f"✅ {who}, компания создана!\n\n"+company_text(c,"owner")+"\n\n"+subscription_text(c["id"]),keyboard())
-        return True
-    if state.startswith("edit_"):
+        send(chat_id, "Действие отменено.", keyboard())
+        return
+
+    if command == "/help":
+        send(
+            chat_id,
+            "📚 Команды LEADPULSE\n\n"
+            "/start — главное меню\n"
+            "/createcompany — создать компанию\n"
+            "/company — информация о компании\n"
+            "/leads — список заявок\n"
+            "/stats — статистика\n"
+            "/employees — сотрудники\n"
+            "/subscription — подписка\n"
+            "/plans — тарифы\n"
+            "/buy start — купить START\n"
+            "/buy pro — купить PRO\n"
+            "/buy business — купить BUSINESS\n"
+            "/promo CODE — применить промокод\n"
+            "/profile — мой профиль\n"
+            "/editprofile — изменить имя\n"
+            "/cancel — отменить действие",
+            keyboard()
+        )
+        return
+
+    if command == "/createcompany":
+        if company_for(uid)[0]:
+            send(chat_id, "У вас уже есть компания.")
+            return
+
+        set_state(uid, "company_name", {})
+        send(chat_id, "🏢 Введите название компании.")
+        return
+
+    if command == "/company":
         c, role = company_for(uid)
-        if not c or role != "owner":
-            clear_state(uid); send(chat_id,"Недостаточно прав."); return True
-        field = {"edit_name":"name","edit_description":"description","edit_phone":"phone"}.get(state)
-        if not field:
-            clear_state(uid); return False
-        val = "" if value.lower() == "/skip" else value[:500]
-        if field == "name" and len(val) < 2:
-            send(chat_id,"Название слишком короткое."); return True
-        run(f"UPDATE companies SET {field}=%s WHERE id=%s",(val,c["id"]))
-        clear_state(uid); send(chat_id,"✅ Данные компании обновлены.",keyboard()); return True
-    return False
 
-
-# ---------------- COMMAND HANDLER ----------------
-
-def help_text():
-    return ("📚 LEADPULSE\n\n/create — создать компанию\n/company — карточка компании\n"
-    "/settings — настройки владельца\n/leads [new|in_progress|closed] — заявки\n"
-    "/lead ID — карточка заявки\n/done ID — закрыть\n/reopen ID — открыть\n"
-    "/priority ID high|normal|low — приоритет\n/note ID текст — заметка\n/delete ID — удалить\n"
-    "/search текст — поиск\n/stats — статистика\n/employees — сотрудники\n"
-    "/add_employee ID — добавить сотрудника\n/remove_employee ID — удалить\n"
-    "/profile — мой профиль\n/editprofile — изменить имя\n"
-    "/plans — тарифы\n/subscription — подписка\n/buy start|pro|business — оплата\n/cancel — отмена")
-
-
-def handle_message(m):
-    chat = m["chat"]["id"]
-    user = m.get("from",{})
-    uid = user.get("id")
-    value = (m.get("text") or "").strip()
-    if m.get("successful_payment"):
-        successful_payment(m); return
-    if not uid or not value:
-        return
-    value = {"📥 Заявки":"/leads","📊 Статистика":"/stats","🏢 Компания":"/company",
-             "⚙️ Настройки":"/settings","👥 Пользователи":"/employees",
-             "💳 Тарифы":"/plans","❓ Помощь":"/help",
-             "👤 Мой профиль":"/profile"}.get(value,value)
-    if value.startswith("/cancel"):
-        clear_state(uid); send(chat,"Шаг отменён.",keyboard()); return
-    if value.startswith("/start"):
-        args = value.split(maxsplit=1)
-        if len(args) == 2:
-            c = company_code(args[1])
-            if c:
-                set_state(uid,"lead_name",{"company_id":c["id"]})
-                send(chat,f"👋 Заявка в компанию «{c['name']}».\nКак вас зовут?"); return
-        profile = get_profile(uid)
-        if not profile:
-            ask_registration(chat,uid)
-        else:
-            send(chat,f"👋 С возвращением, {profile['first_name']}!\n\nДобро пожаловать в LEADPULSE. Чем займёмся сегодня?",keyboard())
-        return
-    if value.startswith("/profile"):
-        p = get_profile(uid)
-        if p:
-            send(chat,profile_text(uid),keyboard())
-        else:
-            ask_registration(chat,uid)
-        return
-    if value.startswith("/editprofile"):
-        if not get_profile(uid):
-            ask_registration(chat,uid)
-        else:
-            ask_registration(chat,uid,editing=True)
-        return
-    st = get_state(uid)
-    if st and message_wizard(chat,uid,st["state"],st["data"] or {},value):
-        return
-    profile = get_profile(uid)
-    if not profile:
-        ask_registration(chat,uid)
-        return
-    if value.startswith("/create"):
-        begin_company(chat,uid); return
-    cmd,arg = parse(value)
-    if cmd == "/help":
-        send(chat,help_text(),keyboard()); return
-    c, role = company_for(uid)
-    if cmd == "/company":
-        send(chat,company_text(c,role),keyboard()) if c else send(chat,"Сначала /create.",keyboard()); return
-    if cmd == "/settings":
-        if not c or role != "owner":
-            send(chat,"Настройки доступны владельцу компании."); return
-        send(chat,"⚙️ Настройки:",ik([[{"text":"Название","callback_data":"edit_name"}],
-        [{"text":"Описание","callback_data":"edit_description"}],[{"text":"Телефон","callback_data":"edit_phone"}]])); return
-    if cmd in ("/plans","/subscription"):
-        if not c: send(chat,"Сначала создайте компанию: /create")
-        elif cmd == "/plans": send(chat,plans_text(),plans_markup())
-        else: send(chat,subscription_text(c["id"]),plans_markup())
-        return
-    if cmd == "/promo":
         if not c:
-            send(chat, "Сначала создайте компанию: /create")
+            send(chat_id, "У вас пока нет компании.")
+            return
+
+        send(chat_id, company_text(c, role))
+        return
+
+    if command == "/leads":
+        c, role = company_for(uid)
+
+        if not c:
+            send(chat_id, "Сначала создайте компанию.")
+            return
+
+        show_leads(chat_id, c["id"])
+        return
+
+    if command == "/stats":
+        c, role = company_for(uid)
+
+        if not c:
+            send(chat_id, "Сначала создайте компанию.")
+            return
+
+        send(chat_id, stats_text(c["id"]))
+        return
+
+    if command == "/employees":
+        c, role = company_for(uid)
+
+        if not c:
+            send(chat_id, "Сначала создайте компанию.")
+            return
+
+        send(chat_id, employees_text(c["id"]))
+        return
+
+    if command == "/subscription":
+        c, role = company_for(uid)
+
+        if not c:
+            send(chat_id, "Сначала создайте компанию.")
+            return
+
+        send(
+            chat_id,
+            subscription_text(c["id"]),
+            plans_markup() if role == "owner" else None
+        )
+        return
+
+    if command == "/plans":
+        send(chat_id, plans_text(), plans_markup())
+        return
+
+    if command == "/buy":
+        c, role = company_for(uid)
+
+        if not c:
+            send(chat_id, "Сначала создайте компанию.")
             return
 
         if role != "owner":
-            send(chat, "Промокоды может активировать только владелец компании.")
+            send(chat_id, "Покупать тариф может только владелец компании.")
             return
 
-        if not arg:
-            send(
-                chat,
-                "🎟 Использование промокода:\n\n"
-                "/promo КОД\n\n"
-                "Например: /promo WELCOME20"
-            )
+        code = args.strip().lower()
+
+        if not code:
+            send(chat_id, "Укажите тариф: /buy start, /buy pro или /buy business")
             return
 
-        apply_promo(chat, uid, arg)
+        invoice(chat_id, c, code)
         return
-    if cmd == "/buy":
-        if not c: send(chat,"Сначала /create."); return
-        if role != "owner": send(chat,"Оплачивать тариф может только владелец."); return
-        if arg.lower() not in ("start","pro","business"): send(chat,"Формат: /buy start|pro|business"); return
-        invoice(chat,c,arg.lower()); return
-    if cmd == "/leads":
-        if not c: send(chat,"Сначала /create."); return
-        flt = arg.lower() or "all"
-        if flt not in ("all","new","in_progress","closed"):
-            send(chat,"Фильтр: /leads new|in_progress|closed"); return
-        if flt == "all":
-            rows = all_rows("SELECT * FROM leads WHERE company_id=%s ORDER BY created_at DESC LIMIT 20",(c["id"],))
-        else:
-            rows = all_rows("SELECT * FROM leads WHERE company_id=%s AND status=%s ORDER BY created_at DESC LIMIT 20",(c["id"],flt))
-        if not rows: send(chat,"Заявок пока нет."); return
-        lines = [f"📥 Заявки «{c['name']}»:"]
-        for x in rows:
-            lines.append(f"{'🆕' if x['status']=='new' else '🟡' if x['status']=='in_progress' else '✅'} №{x['id']} · {x['client_name']} · {PRIORITIES.get(x['priority'],'Обычный')}")
-        lines.append("\nОткрыть: /lead ID"); send(chat,"\n".join(lines)); return
-    if cmd == "/lead":
-        lid = integer(arg); x = lead_for(lid,c["id"]) if c and lid else None
-        if not x: send(chat,"Заявка не найдена."); return
-        msg = (f"📄 Заявка №{x['id']}\n👤 Клиент: {x['client_name']}\n📞 Телефон: {x['phone']}\n"
-        f"📝 Запрос: {x['request']}\n📌 Статус: {STATUSES.get(x['status'],x['status'])}\n"
-        f"🚦 Приоритет: {PRIORITIES.get(x['priority'],x['priority'])}\n💬 Заметка: {x['note'] or '—'}\n🕒 {datefmt(x['created_at'])}")
-        send(chat,msg,ik([[{"text":"В работу","callback_data":f"status_{lid}_in_progress"},
-        {"text":"Закрыть","callback_data":f"status_{lid}_closed"}],
-        [{"text":"Открыть","callback_data":f"status_{lid}_new"}]])); return
-    if cmd in ("/done","/reopen"):
-        lid = integer(arg); x = lead_for(lid,c["id"]) if c and lid else None
-        if not x: send(chat,"Заявка не найдена."); return
-        run("UPDATE leads SET status=%s,updated_at=NOW() WHERE id=%s AND company_id=%s",
-            ("closed" if cmd=="/done" else "new",lid,c["id"]))
-        send(chat,"✅ Статус обновлён."); return
-    if cmd == "/delete":
-        lid = integer(arg)
-        if not c or role != "owner": send(chat,"Удалять заявки может только владелец."); return
-        if not lid or not lead_for(lid,c["id"]): send(chat,"Заявка не найдена."); return
-        run("DELETE FROM leads WHERE id=%s AND company_id=%s",(lid,c["id"]))
-        send(chat,"🗑 Заявка удалена."); return
-    if cmd == "/priority":
-        p = arg.split(maxsplit=1)
-        if not c or len(p)!=2 or not integer(p[0]) or p[1] not in PRIORITIES:
-            send(chat,"Формат: /priority ID high|normal|low"); return
-        if not lead_for(int(p[0]),c["id"]): send(chat,"Заявка не найдена."); return
-        run("UPDATE leads SET priority=%s,updated_at=NOW() WHERE id=%s AND company_id=%s",(p[1],int(p[0]),c["id"]))
-        send(chat,"🚦 Приоритет обновлён."); return
-    if cmd == "/note":
-        p = arg.split(maxsplit=1)
-        if not c or len(p)!=2 or not integer(p[0]) or not lead_for(int(p[0]),c["id"]):
-            send(chat,"Формат: /note ID текст"); return
-        run("UPDATE leads SET note=%s,updated_at=NOW() WHERE id=%s AND company_id=%s",(p[1][:1000],int(p[0]),c["id"]))
-        send(chat,"💬 Заметка сохранена."); return
-    if cmd == "/search":
-        if not c or not arg: send(chat,"Формат: /search текст"); return
-        pat = f"%{arg}%"
-        rows = all_rows("""SELECT * FROM leads WHERE company_id=%s AND
-        (client_name ILIKE %s OR phone ILIKE %s OR request ILIKE %s)
-        ORDER BY created_at DESC LIMIT 20""",(c["id"],pat,pat,pat))
-        send(chat,"🔎 Ничего не найдено." if not rows else "🔎 Результаты:\n"+"\n".join(f"№{x['id']} — {x['client_name']} — {x['phone']}" for x in rows)); return
-    if cmd == "/stats":
-        if not c: send(chat,"Сначала /create."); return
-        s = one("""SELECT COUNT(*) total,COUNT(*) FILTER(WHERE status='new') fresh,
-        COUNT(*) FILTER(WHERE status='in_progress') progress,COUNT(*) FILTER(WHERE status='closed') closed
-        FROM leads WHERE company_id=%s""",(c["id"],))
-        send(chat,f"📊 {c['name']}\n\nВсего: {s['total']}\n🆕 Новых: {s['fresh']}\n🟡 В работе: {s['progress']}\n✅ Закрытых: {s['closed']}\n👥 Пользователей: {user_count(c['id'])}"); return
-    if cmd in ("/employees","/users"):
-        if not c: send(chat,"Сначала /create."); return
-        rows = all_rows("SELECT user_id FROM employees WHERE company_id=%s ORDER BY created_at",(c["id"],))
-        s = subscription(c["id"])
-        lines = [f"👥 Пользователи ({user_count(c['id'])}/{s['employee_limit']})",f"Владелец: {c['owner_id']}"]
-        lines += [f"Сотрудник: {x['user_id']}" for x in rows]
-        send(chat,"\n".join(lines)); return
-    if cmd == "/add_employee":
-        uid2 = integer(arg)
-        if not c or role != "owner": send(chat,"Добавлять сотрудников может только владелец."); return
-        if not uid2 or uid2 == uid: send(chat,"Укажите корректный Telegram ID."); return
-        s = subscription(c["id"])
-        if one("SELECT id FROM employees WHERE company_id=%s AND user_id=%s",(c["id"],uid2)):
-            send(chat,"Пользователь уже добавлен."); return
-        if user_count(c["id"]) >= s["employee_limit"]: send(chat,"Лимит пользователей тарифа исчерпан."); return
-        run("INSERT INTO employees(company_id,user_id) VALUES(%s,%s) ON CONFLICT DO NOTHING",(c["id"],uid2))
-        send(chat,f"✅ Сотрудник {uid2} добавлен.")
-        send(uid2,f"Вас добавили в компанию «{c['name']}» LEADPULSE."); return
-    if cmd == "/remove_employee":
-        uid2 = integer(arg)
-        if not c or role != "owner": send(chat,"Удалять сотрудников может только владелец."); return
-        if not uid2: send(chat,"Формат: /remove_employee TELEGRAM_ID"); return
-        run("DELETE FROM employees WHERE company_id=%s AND user_id=%s",(c["id"],uid2))
-        send(chat,"✅ Сотрудник удалён."); send(uid2,f"Ваш доступ к компании «{c['name']}» закрыт."); return
-    if cmd == "/admin_stats":
-        if str(uid) not in ADMIN_IDS: send(chat,"Нет доступа."); return
-        s = one("SELECT (SELECT COUNT(*) FROM companies) companies,(SELECT COUNT(*) FROM leads) leads,(SELECT COUNT(*) FROM payments) payments")
-        send(chat,f"🛠 LEADPULSE\nКомпаний: {s['companies']}\nЗаявок: {s['leads']}\nПлатежей: {s['payments']}"); return
-    send(chat,"Неизвестная команда. Напишите /help." if value.startswith("/") else "Используйте меню или /help.")
+
+    if command == "/promo":
+        if not args:
+            send(chat_id, "Использование: /promo CODE")
+            return
+
+        apply_promo(chat_id, uid, args)
+        return
+
+    if command == "/profile":
+        send(chat_id, profile_text(uid))
+        return
+
+    if command == "/editprofile":
+        ask_registration(chat_id, uid, editing=True)
+        return
+
+    if command == "/admin_stats":
+        if not is_admin(uid):
+            send(chat_id, "⛔ Нет доступа.")
+            return
+
+        send(chat_id, admin_stats_text())
+        return
+
+    send(chat_id, "Неизвестная команда. Используйте /help.")
 
 
-# ---------------- CALLBACKS / WEBHOOK ----------------
+# ---------------- CALLBACKS ----------------
 
 def handle_callback(q):
-    cid = q["id"]
-    data = q.get("data","")
-    msg = q.get("message",{})
-    chat = msg.get("chat",{}).get("id")
-    uid = q.get("from",{}).get("id")
-    c, role = company_for(uid) if uid else (None,None)
-    if data.startswith("buy_"):
-        if not c or role != "owner": answer(cid,"Покупать тариф может только владелец."); return
-        code = data[4:]
-        if code not in ("start","pro","business"): answer(cid,"Неизвестный тариф."); return
-        answer(cid); invoice(chat,c,code); return
-    if data == "my_subscription":
-        answer(cid)
-        if c: send(chat,subscription_text(c["id"]),plans_markup())
-        else: send(chat,"Сначала /create.")
-        return
-    if data.startswith("edit_"):
-        if not c or role != "owner": answer(cid,"Нет доступа."); return
-        state = data
-        set_state(uid,state,{})
-        answer(cid)
-        prompt = {"edit_name":"Введите новое название.","edit_description":"Введите описание или /skip.","edit_phone":"Введите телефон или /skip."}.get(state,"Введите значение.")
-        send(chat,prompt); return
-    if data.startswith("status_"):
-        if not c: answer(cid,"Компания не найдена."); return
-        try:
-            _, lid, status = data.split("_",2)
-            lid = int(lid)
-        except Exception:
-            answer(cid,"Некорректная команда."); return
-        if status not in STATUSES or not lead_for(lid,c["id"]):
-            answer(cid,"Заявка не найдена."); return
-        run("UPDATE leads SET status=%s,updated_at=NOW() WHERE id=%s AND company_id=%s",(status,lid,c["id"]))
-        answer(cid,"Статус изменён.")
-        send(chat,f"✅ Статус заявки №{lid}: {STATUSES[status]}."); return
-    answer(cid)
+    callback_id = q.get("id")
+    uid = q.get("from", {}).get("id")
+    data = q.get("data", "")
+    chat_id = q.get("message", {}).get("chat", {}).get("id")
 
+    if not uid or not chat_id:
+        answer(callback_id)
+        return
+
+    c, role = company_for(uid)
+
+    if data.startswith("buy_"):
+        code = data[4:].lower()
+
+        if not c:
+            answer(callback_id, "Сначала создайте компанию.")
+            return
+
+        if role != "owner":
+            answer(callback_id, "Оплачивать может только владелец.")
+            return
+
+        answer(callback_id, "Создаю счёт...")
+        invoice(chat_id, c, code)
+        return
+
+    if data.startswith("lead_"):
+        if not c:
+            answer(callback_id, "Компания не найдена.")
+            return
+
+        lead_id = integer(data[5:])
+
+        if not lead_id:
+            answer(callback_id, "Некорректный номер заявки.")
+            return
+
+        lead = lead_for(lead_id, c["id"])
+
+        if not lead:
+            answer(callback_id, "Заявка не найдена.")
+            return
+
+        answer(callback_id)
+
+        send(
+            chat_id,
+            lead_details(lead, c["id"]),
+            ik([
+                [
+                    {
+                        "text": "🆕 Новая",
+                        "callback_data": f"status_{lead_id}_new"
+                    },
+                    {
+                        "text": "🔄 В работе",
+                        "callback_data": f"status_{lead_id}_in_progress"
+                    }
+                ],
+                [
+                    {
+                        "text": "✅ Закрыть",
+                        "callback_data": f"status_{lead_id}_closed"
+                    }
+                ]
+            ])
+        )
+        return
+
+    if data.startswith("status_"):
+        if not c:
+            answer(callback_id, "Компания не найдена.")
+            return
+
+        parts = data.split("_", 2)
+
+        if len(parts) != 3:
+            answer(callback_id, "Некорректный запрос.")
+            return
+
+        lead_id = integer(parts[1])
+        status = parts[2]
+
+        if not lead_id or status not in STATUSES:
+            answer(callback_id, "Некорректный статус.")
+            return
+
+        if role != "owner" and role != "employee":
+            answer(callback_id, "Нет доступа.")
+            return
+
+        lead = lead_for(lead_id, c["id"])
+
+        if not lead:
+            answer(callback_id, "Заявка не найдена.")
+            return
+
+        run(
+            """UPDATE leads
+               SET status=%s,updated_at=NOW()
+               WHERE id=%s AND company_id=%s""",
+            (status, lead_id, c["id"])
+        )
+
+        answer(callback_id, "Статус обновлён.")
+
+        updated = lead_for(lead_id, c["id"])
+
+        send(chat_id, lead_details(updated, c["id"]))
+        return
+
+    answer(callback_id)
+
+
+# ---------------- TEXT HANDLER ----------------
+
+def handle_message(message):
+    chat_id = message.get("chat", {}).get("id")
+    uid = message.get("from", {}).get("id")
+    text = message.get("text", "")
+
+    if not chat_id or not uid:
+        return
+
+    # Платежи обрабатываем до проверки спама,
+    # чтобы не потерять подтверждение оплаты.
+    if message.get("successful_payment"):
+        successful_payment(message)
+        return
+
+    if not spam_allowed(uid):
+        send(chat_id, "⏳ Слишком много сообщений. Попробуйте чуть позже.")
+        return
+
+    if text.startswith("/"):
+        command, args = parse(text)
+        handle_command(chat_id, uid, command, args)
+        return
+
+    if message_wizard(chat_id, uid, text):
+        return
+
+    if text == "📥 Заявки":
+        c, role = company_for(uid)
+
+        if c:
+            show_leads(chat_id, c["id"])
+        else:
+            send(chat_id, "Сначала создайте компанию.")
+        return
+
+    if text == "📊 Статистика":
+        c, role = company_for(uid)
+
+        if c:
+            send(chat_id, stats_text(c["id"]))
+        else:
+            send(chat_id, "Сначала создайте компанию.")
+        return
+
+    if text == "🏢 Компания":
+        c, role = company_for(uid)
+
+        if c:
+            send(chat_id, company_text(c, role))
+        else:
+            send(chat_id, "У вас пока нет компании.")
+        return
+
+    if text == "👥 Пользователи":
+        c, role = company_for(uid)
+
+        if c:
+            send(chat_id, employees_text(c["id"]))
+        else:
+            send(chat_id, "Сначала создайте компанию.")
+        return
+
+    if text == "💳 Тарифы":
+        send(chat_id, plans_text(), plans_markup())
+        return
+
+    if text == "👤 Мой профиль":
+        send(chat_id, profile_text(uid))
+        return
+
+    if text == "⚙️ Настройки":
+        c, role = company_for(uid)
+
+        if c:
+            send(chat_id, subscription_text(c["id"]))
+        else:
+            send(chat_id, "Сначала создайте компанию.")
+        return
+
+    if text == "❓ Помощь":
+        handle_command(chat_id, uid, "/help", "")
+        return
+
+    send(chat_id, "Не понял команду. Используйте /help.")
+
+# ---------------- FLASK WEBHOOK ----------------
 
 @app.route("/", methods=["GET"])
-def home():
+def index():
     return "LEADPULSE is running", 200
 
 
 @app.route("/health", methods=["GET"])
 def health():
     try:
-        one("SELECT 1 AS ok")
-        return {"status":"ok","database":"connected"},200
+        one("SELECT 1")
+        return {
+            "status": "ok",
+            "database": "connected"
+        }, 200
+
     except Exception:
         log.exception("Health check failed")
-        return {"status":"error","database":"unavailable"},500
+
+        return {
+            "status": "error",
+            "database": "unavailable"
+        }, 503
 
 
 @app.route("/webhook", methods=["POST"])
 def webhook():
+    if WEBHOOK_SECRET:
+        received = request.headers.get(
+            "X-Telegram-Bot-Api-Secret-Token",
+            ""
+        )
+
+        if not secrets.compare_digest(received, WEBHOOK_SECRET):
+            log.warning("Rejected webhook with invalid secret")
+            return "Forbidden", 403
+
+    update = request.get_json(silent=True) or {}
+
     try:
-        update = request.get_json(force=True,silent=True) or {}
-        if "pre_checkout_query" in update:
-            precheckout(update["pre_checkout_query"])
-        elif "message" in update:
-            m = update["message"]
-            uid = m.get("from",{}).get("id")
-            value = (m.get("text") or "").strip()
-            if m.get("successful_payment"):
-                successful_payment(m)
-            elif uid and value and spam_allowed(uid):
-                st = get_state(uid)
-                if st and st["state"].startswith("edit_"):
-                    if value.startswith("/cancel"):
-                        clear_state(uid); send(m["chat"]["id"],"Изменение отменено.",keyboard())
-                    else:
-                        message_wizard(m["chat"]["id"],uid,st["state"],st["data"] or {},value)
-                else:
-                    handle_message(m)
-            elif uid and value:
-                send(m["chat"]["id"],"⏳ Слишком много сообщений. Подождите минуту.")
+        if "message" in update:
+            handle_message(update["message"])
+
         elif "callback_query" in update:
-            q = update["callback_query"]
-            if spam_allowed(q.get("from",{}).get("id")):
-                handle_callback(q)
-            else:
-                answer(q["id"],"Слишком много действий. Подождите минуту.")
+            handle_callback(update["callback_query"])
+
+        elif "pre_checkout_query" in update:
+            precheckout(update["pre_checkout_query"])
+
+        return "OK", 200
+
     except Exception:
-        log.exception("Webhook processing error")
-    return "OK",200
+        log.exception("Webhook processing failed")
+        return "Internal Server Error", 500
 
 
 # ---------------- STARTUP ----------------
 
-init_db()
-register_control_bot(
-    app,
-    DATABASE_URL,
-    CONTROL_BOT_TOKEN,
-    ADMIN_IDS,
-    main_bot_token=BOT_TOKEN,
-)
+try:
+    init_db()
+    log.info("Database initialized successfully")
+
+except Exception:
+    log.exception("Database initialization failed")
+    raise
+
+
+if CONTROL_BOT_TOKEN:
+    try:
+        register_control_bot(
+            app,
+            CONTROL_BOT_TOKEN,
+            DATABASE_URL,
+            DEV_IDS or ADMIN_IDS
+        )
+
+        log.info("Control bot registered successfully")
+
+    except Exception:
+        log.exception("Control bot registration failed")
+        raise
+
 
 if __name__ == "__main__":
-    port = int(os.getenv("PORT","10000"))
-    app.run(host="0.0.0.0",port=port)
+    port = int(os.getenv("PORT", "10000"))
+
+    app.run(
+        host="0.0.0.0",
+        port=port
+    )
