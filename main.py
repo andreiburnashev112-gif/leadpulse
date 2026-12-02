@@ -119,11 +119,14 @@ def init_db():
         discount_percent INTEGER NOT NULL DEFAULT 0,duration_days INTEGER NOT NULL DEFAULT 30,
         max_uses INTEGER,uses_count INTEGER NOT NULL DEFAULT 0,expires_at TIMESTAMPTZ,
         is_active BOOLEAN NOT NULL DEFAULT TRUE)""",
+        """ALTER TABLE promo_codes
+        ADD COLUMN IF NOT EXISTS reserved_uses INTEGER NOT NULL DEFAULT 0
+        CHECK(reserved_uses >= 0)""",
         """CREATE TABLE IF NOT EXISTS discount_settings(
         plan_code TEXT PRIMARY KEY REFERENCES plans(code),
         discount_percent INTEGER NOT NULL DEFAULT 0
             CHECK(discount_percent BETWEEN 0 AND 90),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()""",
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
         """CREATE TABLE IF NOT EXISTS user_rate_limits(
         user_id BIGINT PRIMARY KEY,window_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         message_count INTEGER NOT NULL DEFAULT 0,blocked_until TIMESTAMPTZ)""",
@@ -399,7 +402,7 @@ def get_promo(code, plan_code):
              AND plan_code=%s
              AND is_active=TRUE
              AND (expires_at IS NULL OR expires_at>NOW())
-             AND (max_uses IS NULL OR uses_count<max_uses)""",
+             AND (max_uses IS NULL OR uses_count + reserved_uses < max_uses)""",
         (code, plan_code)
     )
 
@@ -447,7 +450,7 @@ def apply_promo(chat_id, uid, code):
            WHERE UPPER(code)=UPPER(%s)
              AND is_active=TRUE
              AND (expires_at IS NULL OR expires_at>NOW())
-             AND (max_uses IS NULL OR uses_count<max_uses)""",
+             AND (max_uses IS NULL OR uses_count + reserved_uses < max_uses)""",
         (code,)
     )
 
@@ -486,7 +489,9 @@ def plans_markup():
                [{"text":"📊 Моя подписка","callback_data":"my_subscription"}]])
 
 
+
 def invoice(chat_id, company, code):
+    expire_pending_payments()
     p = PLANS.get(code)
 
     if not p or code == "free":
@@ -518,6 +523,15 @@ def invoice(chat_id, company, code):
         send(chat_id, "Не удалось рассчитать стоимость.")
         return
 
+    promo_row = pricing["promo"]
+    promo_id = promo_row["id"] if promo_row else None
+
+    duration_days = (
+        int(promo_row["duration_days"] or 30)
+        if promo_row else 30
+    )
+    duration_days = max(1, min(duration_days, 3650))
+
     payload = f"lp:{company['id']}:{code}:{secrets.token_urlsafe(12)}"
 
     raw = {
@@ -525,67 +539,127 @@ def invoice(chat_id, company, code):
         "base_amount_stars": pricing["base"],
         "discount_percent": pricing["discount"],
         "promo_code": promo_code,
-        "promo_code_id": (
-            pricing["promo"]["id"]
-            if pricing["promo"] else None
-        ),
-        "duration_days": 30
+        "promo_code_id": promo_id,
+        "duration_days": duration_days,
+        "promo_reserved": bool(promo_id)
     }
 
     try:
-        run(
-            """INSERT INTO payments(
-                company_id,plan_code,provider,idempotency_key,
-                amount_rub,amount_stars,currency,status,raw_payload
-            )
-            VALUES(
-                %s,%s,'telegram_stars',%s,%s,%s,
-                'XTR','pending',%s::jsonb
-            )""",
-            (
-                company["id"],
-                code,
-                payload,
-                p["rub"],
-                pricing["amount"],
-                json.dumps(raw, ensure_ascii=False)
-            )
-        )
+        with db() as conn:
+            with conn.cursor() as cur:
+
+                # Резервируем использование промокода.
+                if promo_id:
+                    cur.execute(
+                        """UPDATE promo_codes
+                           SET reserved_uses = reserved_uses + 1
+                           WHERE id = %s
+                             AND plan_code = %s
+                             AND is_active = TRUE
+                             AND (expires_at IS NULL OR expires_at > NOW())
+                             AND (
+                                 max_uses IS NULL
+                                 OR uses_count + reserved_uses < max_uses
+                             )
+                           RETURNING id""",
+                        (promo_id, code)
+                    )
+
+                    if not cur.fetchone():
+                        send(
+                            chat_id,
+                            "❌ Лимит использований промокода уже исчерпан."
+                        )
+                        return
+
+                # Создаём платёж в той же транзакции.
+                cur.execute(
+                    """INSERT INTO payments(
+                        company_id,plan_code,provider,idempotency_key,
+                        amount_rub,amount_stars,currency,status,raw_payload
+                    )
+                    VALUES(
+                        %s,%s,'telegram_stars',%s,%s,%s,
+                        'XTR','pending',%s::jsonb
+                    )""",
+                    (
+                        company["id"],
+                        code,
+                        payload,
+                        p["rub"],
+                        pricing["amount"],
+                        json.dumps(raw, ensure_ascii=False)
+                    )
+                )
+
     except Exception:
         log.exception("Payment record creation failed")
         send(chat_id, "Не удалось создать счёт.")
         return
 
-    description = f"Подписка на 30 дней: {p['name']}"
+    description = f"Подписка на {duration_days} дней: {p['name']}"
 
     if pricing["discount"]:
         description += f". Скидка {pricing['discount']}%"
 
-    result = tg(
-        "sendInvoice",
-        {
-            "chat_id": chat_id,
-            "title": f"LEADPULSE — {p['name']}",
-            "description": description,
-            "payload": payload,
-            "provider_token": "",
-            "currency": "XTR",
-            "prices": [{
-                "label": f"{p['name']} на 30 дней",
-                "amount": pricing["amount"]
-            }]
-        }
-    )
+    try:
+        result = tg(
+            "sendInvoice",
+            {
+                "chat_id": chat_id,
+                "title": f"LEADPULSE — {p['name']}",
+                "description": description,
+                "payload": payload,
+                "provider_token": "",
+                "currency": "XTR",
+                "prices": [{
+                    "label": f"{p['name']} на {duration_days} дней",
+                    "amount": pricing["amount"]
+                }]
+            }
+        )
+    except Exception:
+        log.exception("Telegram invoice request failed")
+
+        # Результат неизвестен: не освобождаем резерв,
+        # поскольку Telegram мог успеть создать счёт.
+        send(
+            chat_id,
+            "⚠️ Не удалось подтвердить создание счёта.\n\n"
+            "Возможно, Telegram уже получил запрос. "
+            "Не создавайте повторный счёт прямо сейчас. "
+            "Резерв промокода будет сохранён до завершения "
+            "срока ожидания."
+        )
+        return
 
     if not result.get("ok"):
-        run(
-            """UPDATE payments
-               SET status='failed'
-               WHERE idempotency_key=%s
-                 AND status='pending'""",
-            (payload,)
+        try:
+            with db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """UPDATE payments
+                           SET status='failed'
+                           WHERE idempotency_key=%s
+                             AND status='pending'""",
+                        (payload,)
+                    )
+
+                    if cur.rowcount == 1 and promo_id:
+                        cur.execute(
+                            """UPDATE promo_codes
+                               SET reserved_uses = GREATEST(reserved_uses - 1, 0)
+                               WHERE id = %s""",
+                            (promo_id,)
+                        )
+
+        except Exception:
+            log.exception("Failed to release promo reservation")
+
+        send(
+            chat_id,
+            "Telegram не смог выставить счёт. Попробуйте позже."
         )
-        send(chat_id, "Telegram не смог выставить счёт. Попробуйте позже.")
         return
 
     if promo_code:
@@ -595,58 +669,319 @@ def invoice(chat_id, company, code):
         chat_id,
         f"💳 Счёт создан!\n\n"
         f"Тариф: {p['name']}\n"
+        f"Срок: {duration_days} дней\n"
         f"Обычная стоимость: {pricing['base']} ⭐\n"
         f"Скидка: {pricing['discount']}%\n"
         f"К оплате: {pricing['amount']} ⭐"
     )
 
+
+def expire_pending_payments():
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT id, raw_payload
+                   FROM payments
+                   WHERE status = 'pending'
+                     AND created_at <= NOW() - INTERVAL '24 hours'
+                   FOR UPDATE"""
+            )
+
+            expired = cur.fetchall()
+
+            for payment in expired:
+                raw = payment.get("raw_payload") or {}
+
+                if isinstance(raw, str):
+                    raw = json.loads(raw)
+
+                cur.execute(
+                    """UPDATE payments
+                       SET status = 'failed'
+                       WHERE id = %s AND status = 'pending'""",
+                    (payment["id"],)
+                )
+
+                if cur.rowcount == 1 and raw.get("promo_reserved"):
+                    promo_id = raw.get("promo_code_id")
+
+                    if promo_id:
+                        cur.execute(
+                            """UPDATE promo_codes
+                               SET reserved_uses = GREATEST(reserved_uses - 1, 0)
+                               WHERE id = %s""",
+                            (promo_id,)
+                        )
+
+
 def precheckout(q):
-    p = one("SELECT * FROM payments WHERE idempotency_key=%s AND status='pending'",(q.get("invoice_payload",""),))
-    ok = bool(p and q.get("currency") == "XTR" and q.get("total_amount") == p["amount_stars"])
-    payload = {"pre_checkout_query_id":q["id"],"ok":ok}
-    if not ok:
-        payload["error_message"] = "Счёт недействителен. Создайте новый через /plans."
-    tg("answerPreCheckoutQuery",payload)
+    try:
+        expire_pending_payments()
+
+        p = one(
+            """SELECT * FROM payments
+               WHERE idempotency_key = %s
+                 AND status = 'pending'
+                 AND created_at > NOW() - INTERVAL '24 hours'""",
+            (q.get("invoice_payload", ""),)
+        )
+
+        ok = bool(
+            p
+            and q.get("currency") == "XTR"
+            and q.get("total_amount") == p["amount_stars"]
+        )
+
+        payload = {
+            "pre_checkout_query_id": q["id"],
+            "ok": ok
+        }
+
+        if not ok:
+            payload["error_message"] = (
+                "Счёт недействителен или просрочен. "
+                "Создайте новый через /plans."
+            )
+
+        tg("answerPreCheckoutQuery", payload)
+
+    except Exception:
+        log.exception("Pre-checkout validation failed")
+        tg(
+            "answerPreCheckoutQuery",
+            {
+                "pre_checkout_query_id": q["id"],
+                "ok": False,
+                "error_message": "Ошибка проверки счёта. Попробуйте позже."
+            }
+        )
 
 
 def successful_payment(message):
     sp = message.get("successful_payment") or {}
-    payload, charge = sp.get("invoice_payload"), sp.get("telegram_payment_charge_id")
+    payload = sp.get("invoice_payload")
+    charge = sp.get("telegram_payment_charge_id")
+
     if not payload or not charge:
-        log.error("Successful payment missing identifiers"); return
-    chat_id = message.get("chat",{}).get("id")
-    company_id = code = None
+        log.error("Successful payment missing identifiers")
+        return
+
+    chat_id = message.get("chat", {}).get("id")
+    company_id = None
     activated = False
+    duration_days = 30
+
     try:
         with db() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT * FROM payments WHERE idempotency_key=%s FOR UPDATE",(payload,))
+                                cur.execute(
+                    "SELECT * FROM payments WHERE idempotency_key=%s FOR UPDATE",
+                    (payload,)
+                )
                 p = cur.fetchone()
-                if not p or p["status"] == "succeeded":
+
+                if not p:
+                    log.error(
+                        "Payment not found. Payload: %s",
+                        payload
+                    )
                     return
-                company_id, code = p["company_id"], p["plan_code"]
-                if sp.get("currency") != "XTR" or sp.get("total_amount") != p["amount_stars"]:
-                    cur.execute("UPDATE payments SET status='review' WHERE id=%s",(p["id"],)); return
-                cur.execute("""UPDATE payments SET status='succeeded',provider_payment_id=%s,paid_at=NOW()
-                WHERE id=%s AND status='pending'""",(charge,p["id"]))
+
+                if p["status"] == "succeeded":
+                    log.info(
+                        "Duplicate successful payment ignored. Payment ID: %s",
+                        p["id"]
+                    )
+                    return
+
+                if p["status"] != "pending":
+                    return
+
+                if (
+                    sp.get("currency") != "XTR"
+                    or sp.get("total_amount") != p["amount_stars"]
+                ):
+                    cur.execute(
+                        "UPDATE payments SET status='review' WHERE id=%s",
+                        (p["id"],)
+                    )
+                    return
+
+                cur.execute(
+                    """SELECT id
+                       FROM payments
+                       WHERE provider_payment_id = %s
+                         AND id != %s
+                       LIMIT 1
+                       FOR UPDATE""",
+                    (charge, p["id"])
+                )
+
+                duplicate_charge = cur.fetchone()
+
+                if duplicate_charge:
+                    log.critical(
+                        "Duplicate Telegram charge ID detected. "
+                        "Payment ID: %s, existing payment ID: %s",
+                        p["id"],
+                        duplicate_charge["id"]
+                    )
+
+                    cur.execute(
+                        """UPDATE payments
+                           SET status = 'review'
+                           WHERE id = %s""",
+                        (p["id"],)
+                    )
+                    return
+                    
+                raw = p.get("raw_payload") or {}
+
+                if isinstance(raw, str):
+                    raw = json.loads(raw)
+
+                duration_days = int(raw.get("duration_days") or 30)
+                duration_days = max(1, min(duration_days, 3650))
+
+                company_id = p["company_id"]
+                code = p["plan_code"]
+                
+                   cur.execute(
+                    """INSERT INTO payment_events(
+                           provider,provider_event_id,payment_id,
+                           event_type,payload,processed_at
+                       )
+                       VALUES(
+                           'telegram_stars',%s,%s,
+                           'successful_payment',%s::jsonb,NOW()
+                       )
+                       ON CONFLICT(provider,provider_event_id)
+                       DO NOTHING
+                       RETURNING id""",
+                    (
+                        charge,
+                        p["id"],
+                        json.dumps(sp, ensure_ascii=False)
+                    )
+                )
+
+                event = cur.fetchone()
+
+                if not event:
+                    log.critical(
+                        "Duplicate payment event detected. "
+                        "Payment ID: %s, charge: %s",
+                        p["id"],
+                        charge
+                    )
+
+                    cur.execute(
+                        """UPDATE payments
+                           SET status = 'review'
+                           WHERE id = %s""",
+                        (p["id"],)
+                    )
+                    return
+
+                cur.execute(
+                    """UPDATE payments
+                       SET status='succeeded',
+                           provider_payment_id=%s,
+                           paid_at=NOW()
+                       WHERE id=%s AND status='pending'""",
+                    (charge, p["id"])
+                )
+
                 if cur.rowcount != 1:
                     return
-                cur.execute("""INSERT INTO subscriptions(company_id,plan_code,status,starts_at,ends_at,updated_at)
-                VALUES(%s,%s,'active',NOW(),NOW()+INTERVAL '30 days',NOW())
-                ON CONFLICT(company_id) DO UPDATE SET plan_code=EXCLUDED.plan_code,status='active',
-                starts_at=NOW(),ends_at=NOW()+INTERVAL '30 days',updated_at=NOW()""",(company_id,code))
-                cur.execute("""INSERT INTO payment_events(provider,provider_event_id,payment_id,event_type,payload,processed_at)
-                VALUES('telegram_stars',%s,%s,'successful_payment',%s::jsonb,NOW())
-                ON CONFLICT(provider,provider_event_id) DO NOTHING""",
-                (charge,p["id"],json.dumps(sp,ensure_ascii=False)))
+
+                # Учитываем промокод только после успешной оплаты.
+                promo_id = raw.get("promo_code_id")
+
+                if promo_id:
+                    cur.execute(
+                        """UPDATE promo_codes
+                           SET uses_count = uses_count + 1,
+                               reserved_uses = reserved_uses - 1
+                           WHERE id = %s
+                             AND reserved_uses > 0
+                             AND (
+                                 max_uses IS NULL
+                                 OR uses_count < max_uses
+                             )
+                           RETURNING id""",
+                        (promo_id,)
+                    )
+
+                    promo_updated = cur.fetchone()
+
+                    if not promo_updated:
+                        log.critical(
+                            "Promo usage accounting failed. "
+                            "Payment ID: %s, promo ID: %s",
+                            p["id"],
+                            promo_id
+                        )
+
+                cur.execute(
+                    """INSERT INTO subscriptions(
+                           company_id,plan_code,status,
+                           starts_at,ends_at,updated_at
+                       )
+                       VALUES(
+                           %s,%s,'active',
+                           NOW(),
+                           NOW() + (%s * INTERVAL '1 day'),
+                           NOW()
+                       )
+                       ON CONFLICT(company_id) DO UPDATE SET
+                           plan_code=EXCLUDED.plan_code,
+                           status='active',
+                           starts_at=NOW(),
+                           ends_at=EXCLUDED.ends_at,
+                           updated_at=NOW()""",
+                    (company_id, code, duration_days)
+                )
+
+                cur.execute(
+                    """INSERT INTO payment_events(
+                           provider,provider_event_id,payment_id,
+                           event_type,payload,processed_at
+                       )
+                       VALUES(
+                           'telegram_stars',%s,%s,
+                           'successful_payment',%s::jsonb,NOW()
+                       )
+                       ON CONFLICT(provider,provider_event_id)
+                       DO NOTHING""",
+                    (
+                        charge,
+                        p["id"],
+                        json.dumps(sp, ensure_ascii=False)
+                    )
+                )
+
                 activated = True
+
     except Exception:
         log.exception("Payment activation failed")
+
         if chat_id:
-            send(chat_id,"Платёж получен, но активация не завершилась. Напишите в поддержку; повторно не оплачивайте.")
+            send(
+                chat_id,
+                "Платёж получен, но активация не завершилась. "
+                "Напишите в поддержку; повторно не оплачивайте."
+            )
         return
+
     if activated and chat_id:
-        send(chat_id,"🎉 Оплата прошла! Тариф активирован на 30 дней.\n\n"+subscription_text(company_id),keyboard())
+        send(
+            chat_id,
+            f"🎉 Оплата прошла!\n"
+            f"Тариф активирован на {duration_days} дней.\n\n"
+            + subscription_text(company_id),
+            keyboard()
+        )
 
 
 # ---------------- SPAM GUARD ----------------
@@ -806,6 +1141,26 @@ def handle_message(m):
         if not c: send(chat,"Сначала создайте компанию: /create")
         elif cmd == "/plans": send(chat,plans_text(),plans_markup())
         else: send(chat,subscription_text(c["id"]),plans_markup())
+        return
+    if cmd == "/promo":
+        if not c:
+            send(chat, "Сначала создайте компанию: /create")
+            return
+
+        if role != "owner":
+            send(chat, "Промокоды может активировать только владелец компании.")
+            return
+
+        if not arg:
+            send(
+                chat,
+                "🎟 Использование промокода:\n\n"
+                "/promo КОД\n\n"
+                "Например: /promo WELCOME20"
+            )
+            return
+
+        apply_promo(chat, uid, arg)
         return
     if cmd == "/buy":
         if not c: send(chat,"Сначала /create."); return
