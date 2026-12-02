@@ -40,6 +40,16 @@ def init_db():
                 status TEXT NOT NULL DEFAULT 'new'
             )
         """)
+                con.execute("""
+            CREATE TABLE IF NOT EXISTS lead_sessions (
+                chat_id INTEGER PRIMARY KEY,
+                company_id INTEGER NOT NULL,
+                client_name TEXT,
+                phone TEXT,
+                request TEXT,
+                step TEXT NOT NULL
+            )
+        """)
 
 
 def send_message(chat_id, text):
@@ -55,7 +65,35 @@ def handle_message(message):
     user_id = message["from"]["id"]
     text = message.get("text", "").strip()
 
-    if text == "/start":
+        if text.startswith("/start"):
+        parts = text.split(maxsplit=1)
+
+        if len(parts) == 2:
+            code = parts[1].strip()
+
+            with db() as con:
+                company = con.execute(
+                    "SELECT id, name FROM companies WHERE code = ?",
+                    (code,)
+                ).fetchone()
+
+                if not company:
+                    send_message(chat_id, "❌ Компания не найдена.")
+                    return
+
+                con.execute("""
+                    INSERT OR REPLACE INTO lead_sessions
+                    (chat_id, company_id, step)
+                    VALUES (?, ?, 'name')
+                """, (chat_id, company["id"]))
+
+            send_message(
+                chat_id,
+                f"👋 Вы оставляете заявку компании «{company['name']}».\n\n"
+                "Как вас зовут?"
+            )
+            return
+
         send_message(
             chat_id,
             "👋 Добро пожаловать в LEADPULSE!\n\n"
@@ -64,11 +102,101 @@ def handle_message(message):
         )
         return
 
+    with db() as con:
+        session = con.execute(
+            "SELECT * FROM lead_sessions WHERE chat_id = ?",
+            (chat_id,)
+        ).fetchone()
+
+        if session and session["step"] == "name":
+            if not text or text.startswith("/"):
+                send_message(chat_id, "Пожалуйста, напишите ваше имя.")
+                return
+
+            con.execute(
+                "UPDATE lead_sessions SET client_name = ?, step = 'phone' "
+                "WHERE chat_id = ?",
+                (text[:100], chat_id)
+            )
+
+            send_message(chat_id, "📞 Теперь отправьте ваш номер телефона.")
+            return
+
+        if session and session["step"] == "phone":
+            if not text or text.startswith("/"):
+                send_message(chat_id, "Пожалуйста, отправьте номер телефона.")
+                return
+
+            con.execute(
+                "UPDATE lead_sessions SET phone = ?, step = 'request' "
+                "WHERE chat_id = ?",
+                (text[:30], chat_id)
+            )
+
+            send_message(chat_id, "📝 Опишите, какая услуга вам нужна.")
+            return
+
+        if session and session["step"] == "request":
+            if not text or text.startswith("/"):
+                send_message(chat_id, "Пожалуйста, опишите вашу заявку.")
+                return
+
+            con.execute(
+                "INSERT INTO leads (company_id, client_name, phone, request) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    session["company_id"],
+                    session["client_name"],
+                    session["phone"],
+                    text[:1000]
+                )
+            )
+
+            con.execute(
+                "DELETE FROM lead_sessions WHERE chat_id = ?",
+                (chat_id,)
+            )
+
+            send_message(
+                chat_id,
+                "✅ Ваша заявка успешно отправлена!\n"
+                "Спасибо за обращение."
+            )
+            return
+
     if text.startswith("/create"):
         name = text.replace("/create", "", 1).strip()
 
         if not name:
             send_message(chat_id, "Напишите название компании:\n/create Моя компания")
+            return
+            
+                    if session and session["step"] == "request":
+            if not text or text.startswith("/"):
+                send_message(chat_id, "Пожалуйста, опишите вашу заявку.")
+                return
+
+            con.execute(
+                "INSERT INTO leads (company_id, client_name, phone, request) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    session["company_id"],
+                    session["client_name"],
+                    session["phone"],
+                    text[:1000]
+                )
+            )
+
+            con.execute(
+                "DELETE FROM lead_sessions WHERE chat_id = ?",
+                (chat_id,)
+            )
+
+            send_message(
+                chat_id,
+                "✅ Ваша заявка успешно отправлена!\n"
+                "Спасибо за обращение."
+            )
             return
 
         code = secrets.token_urlsafe(8)
@@ -88,14 +216,17 @@ def handle_message(message):
                 (user_id, name[:100], code)
             )
 
+                bot_username = "LeadPulseSystemBot"
+
         send_message(
             chat_id,
             f"✅ Компания «{name[:100]}» создана!\n\n"
-            f"Код компании: {code}\n"
-            "Следующий этап — подключение приёма заявок."
+            f"🔗 Ссылка для клиентов:\n"
+            f"https://t.me/{bot_username}?start={code}\n\n"
+            "Отправьте эту ссылку своим клиентам!"
         )
         return
-
+        
     if text == "/leads":
         with db() as con:
             company = con.execute(
