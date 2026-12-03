@@ -1,1 +1,1 @@
-"""Core modules for LEADPULSE."""
+"""LEADPULSE core modules."""

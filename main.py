@@ -176,6 +176,29 @@ def init_db():
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )""",
 
+        """CREATE TABLE IF NOT EXISTS user_accounts(
+            user_id BIGINT PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            last_name TEXT,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+
+        "CREATE INDEX IF NOT EXISTS idx_user_accounts_username ON user_accounts(LOWER(username))",
+
+        """CREATE TABLE IF NOT EXISTS control_audit(
+            id BIGSERIAL PRIMARY KEY,
+            admin_id BIGINT NOT NULL,
+            action TEXT NOT NULL,
+            target_user_id BIGINT,
+            company_id BIGINT,
+            old_plan TEXT,
+            new_plan TEXT,
+            duration_days INTEGER,
+            details JSONB NOT NULL DEFAULT '{}'::jsonb,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+
         """CREATE TABLE IF NOT EXISTS user_states(
             user_id BIGINT PRIMARY KEY,
             state TEXT NOT NULL,
@@ -447,6 +470,27 @@ def save_profile(uid, first_name):
         ON CONFLICT(user_id) DO UPDATE
         SET first_name=EXCLUDED.first_name,updated_at=NOW()""",
         (uid, first_name)
+    )
+
+
+def remember_telegram_user(user):
+    """Keep the latest Telegram username for developer lookup in CONTROL."""
+    if not user or not user.get("id"):
+        return
+    run(
+        """INSERT INTO user_accounts(user_id,username,first_name,last_name,updated_at)
+           VALUES(%s,%s,%s,%s,NOW())
+           ON CONFLICT(user_id) DO UPDATE SET
+             username=EXCLUDED.username,
+             first_name=EXCLUDED.first_name,
+             last_name=EXCLUDED.last_name,
+             updated_at=NOW()""",
+        (
+            int(user["id"]),
+            (user.get("username") or "").lstrip("@") or None,
+            user.get("first_name") or "",
+            user.get("last_name") or "",
+        )
     )
 
 
@@ -2188,7 +2232,8 @@ def handle_command(chat_id, uid, command, args):
 
 def handle_callback(q):
     callback_id = q.get("id")
-    uid = q.get("from", {}).get("id")
+    telegram_user = q.get("from") or {}
+    uid = telegram_user.get("id")
     data = q.get("data", "")
     chat_id = q.get("message", {}).get("chat", {}).get("id")
 
@@ -2196,6 +2241,7 @@ def handle_callback(q):
         answer(callback_id)
         return
 
+    remember_telegram_user(telegram_user)
     c, role = company_for(uid)
 
     if data.startswith("buy_"):
@@ -2327,11 +2373,14 @@ def handle_callback(q):
 
 def handle_message(message):
     chat_id = message.get("chat", {}).get("id")
-    uid = message.get("from", {}).get("id")
+    telegram_user = message.get("from") or {}
+    uid = telegram_user.get("id")
     text = message.get("text", "")
 
     if not chat_id or not uid:
         return
+
+    remember_telegram_user(telegram_user)
 
     # Платежи обрабатываем до проверки спама,
     # чтобы не потерять подтверждение оплаты.
