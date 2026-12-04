@@ -35,7 +35,11 @@ try:
     AI_DAILY_LIMIT = max(0, int(os.getenv("AI_DAILY_LIMIT", "3")))
 except ValueError:
     AI_DAILY_LIMIT = 3
-AI_ALLOW_LEAD_TEXT = os.getenv("AI_ALLOW_LEAD_TEXT", "false").strip().lower() in ("1", "true", "yes", "on")
+
+AI_ALLOW_LEAD_TEXT = (
+    os.getenv("AI_ALLOW_LEAD_TEXT", "false").strip().lower()
+    in ("1", "true", "yes", "on")
+)
 
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 if not WEBHOOK_SECRET:
@@ -70,7 +74,11 @@ PLANS = {
         "stars": 300,
         "leads": 500,
         "users": 10,
-        "features": ["Экспорт заявок в CSV", "Внутренние заметки к заявкам", "Команда до 10 человек"]
+        "features": [
+            "Экспорт заявок в CSV",
+            "Внутренние заметки к заявкам",
+            "Команда до 10 человек"
+        ]
     },
     "business": {
         "name": "BUSINESS",
@@ -78,7 +86,11 @@ PLANS = {
         "stars": 600,
         "leads": None,
         "users": 30,
-        "features": ["Безлимитные заявки", "Экспорт CSV и заметки", "Команда до 30 человек"]
+        "features": [
+            "Безлимитные заявки",
+            "Экспорт CSV и заметки",
+            "Команда до 30 человек"
+        ]
     }
 }
 
@@ -165,6 +177,9 @@ def init_db():
             status TEXT NOT NULL DEFAULT 'new',
             priority TEXT NOT NULL DEFAULT 'normal',
             note TEXT DEFAULT '',
+            client_telegram_id BIGINT,
+            ai_consent BOOLEAN NOT NULL DEFAULT FALSE,
+            ai_consent_at TIMESTAMPTZ,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )""",
@@ -174,29 +189,6 @@ def init_db():
             first_name TEXT NOT NULL,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )""",
-
-        """CREATE TABLE IF NOT EXISTS user_accounts(
-            user_id BIGINT PRIMARY KEY,
-            username TEXT,
-            first_name TEXT,
-            last_name TEXT,
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )""",
-
-        "CREATE INDEX IF NOT EXISTS idx_user_accounts_username ON user_accounts(LOWER(username))",
-
-        """CREATE TABLE IF NOT EXISTS control_audit(
-            id BIGSERIAL PRIMARY KEY,
-            admin_id BIGINT NOT NULL,
-            action TEXT NOT NULL,
-            target_user_id BIGINT,
-            company_id BIGINT,
-            old_plan TEXT,
-            new_plan TEXT,
-            duration_days INTEGER,
-            details JSONB NOT NULL DEFAULT '{}'::jsonb,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )""",
 
         """CREATE TABLE IF NOT EXISTS user_states(
@@ -271,7 +263,7 @@ def init_db():
         """ALTER TABLE promo_codes
         ADD COLUMN IF NOT EXISTS reserved_uses INTEGER NOT NULL DEFAULT 0
         CHECK(reserved_uses >= 0)""",
-        
+
         """ALTER TABLE payments
         ADD COLUMN IF NOT EXISTS prechecked_at TIMESTAMPTZ""",
 
@@ -280,6 +272,15 @@ def init_db():
 
         """ALTER TABLE leads
         ADD COLUMN IF NOT EXISTS note TEXT NOT NULL DEFAULT ''""",
+
+        """ALTER TABLE leads
+        ADD COLUMN IF NOT EXISTS client_telegram_id BIGINT""",
+
+        """ALTER TABLE leads
+        ADD COLUMN IF NOT EXISTS ai_consent BOOLEAN NOT NULL DEFAULT FALSE""",
+
+        """ALTER TABLE leads
+        ADD COLUMN IF NOT EXISTS ai_consent_at TIMESTAMPTZ""",
 
         """CREATE TABLE IF NOT EXISTS discount_settings(
             plan_code TEXT PRIMARY KEY REFERENCES plans(code),
@@ -297,8 +298,10 @@ def init_db():
 
         "CREATE INDEX IF NOT EXISTS idx_leads_company_created ON leads(company_id,created_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_leads_company_status ON leads(company_id,status)",
+        "CREATE INDEX IF NOT EXISTS idx_leads_client_telegram ON leads(client_telegram_id)",
         "CREATE INDEX IF NOT EXISTS idx_employees_user ON employees(user_id)",
         "CREATE INDEX IF NOT EXISTS idx_payments_company ON payments(company_id,created_at DESC)",
+
         """CREATE TABLE IF NOT EXISTS ai_usage(
             id BIGSERIAL PRIMARY KEY,
             company_id BIGINT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
@@ -307,6 +310,7 @@ def init_db():
             status TEXT NOT NULL DEFAULT 'reserved',
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )""",
+
         "CREATE INDEX IF NOT EXISTS idx_ai_usage_company_created ON ai_usage(company_id,created_at DESC)"
     ]
 
@@ -473,27 +477,6 @@ def save_profile(uid, first_name):
     )
 
 
-def remember_telegram_user(user):
-    """Keep the latest Telegram username for developer lookup in CONTROL."""
-    if not user or not user.get("id"):
-        return
-    run(
-        """INSERT INTO user_accounts(user_id,username,first_name,last_name,updated_at)
-           VALUES(%s,%s,%s,%s,NOW())
-           ON CONFLICT(user_id) DO UPDATE SET
-             username=EXCLUDED.username,
-             first_name=EXCLUDED.first_name,
-             last_name=EXCLUDED.last_name,
-             updated_at=NOW()""",
-        (
-            int(user["id"]),
-            (user.get("username") or "").lstrip("@") or None,
-            user.get("first_name") or "",
-            user.get("last_name") or "",
-        )
-    )
-
-
 def ask_registration(chat_id, uid, editing=False, pending_args=""):
     set_state(
         uid,
@@ -561,9 +544,7 @@ def company_code(code):
 
 def company_url(c):
     return f"https://t.me/LeadPulseSystemBot?start=lead_{c['invite_code']}"
-
-
-def employee_url(c):
+    def employee_url(c):
     return f"https://t.me/LeadPulseSystemBot?start={c['invite_code']}"
 
 
@@ -686,45 +667,72 @@ def user_count(company_id):
 def plan_allows(company_id, minimum_plan):
     order = {"free": 0, "start": 1, "pro": 2, "business": 3}
     current = subscription(company_id)
-    return bool(current and order.get(current["plan_code"], 0) >= order[minimum_plan])
+    return bool(
+        current
+        and order.get(current["plan_code"], 0) >= order[minimum_plan]
+    )
 
 
 def send_csv(chat_id, company_id):
     if not plan_allows(company_id, "pro"):
-        send(chat_id, "🔒 Экспорт доступен на тарифах PRO и BUSINESS. Используйте /plans.")
+        send(
+            chat_id,
+            "🔒 Экспорт доступен на тарифах PRO и BUSINESS. Используйте /plans."
+        )
         return
+
     rows = all_rows(
         """SELECT id,client_name,phone,request,status,priority,note,created_at
            FROM leads WHERE company_id=%s ORDER BY created_at DESC""",
         (company_id,)
     )
+
     if not rows:
         send(chat_id, "📭 Пока нечего экспортировать — заявок нет.")
         return
+
     output = io.StringIO()
     writer = csv.writer(output, delimiter=";")
-    writer.writerow(["ID", "Клиент", "Телефон", "Запрос", "Статус",
-                     "Приоритет", "Заметка", "Создана"])
+
+    writer.writerow([
+        "ID", "Клиент", "Телефон", "Запрос", "Статус",
+        "Приоритет", "Заметка", "Создана"
+    ])
+
     for row in rows:
         writer.writerow([
-            row["id"], row["client_name"], row["phone"], row["request"],
+            row["id"],
+            row["client_name"],
+            row["phone"],
+            row["request"],
             STATUSES.get(row["status"], row["status"]),
             PRIORITIES.get(row["priority"], row["priority"]),
-            row.get("note") or "", datefmt(row["created_at"])
+            row.get("note") or "",
+            datefmt(row["created_at"])
         ])
+
     file_obj = io.BytesIO(output.getvalue().encode("utf-8-sig"))
     file_name = f"leadpulse_leads_{company_id}.csv"
+
     try:
         response = requests.post(
             f"{TG}/sendDocument",
-            data={"chat_id": chat_id, "caption": f"📊 Экспорт заявок: {len(rows)}"},
-            files={"document": (file_name, file_obj, "text/csv")},
+            data={
+                "chat_id": chat_id,
+                "caption": f"📊 Экспорт заявок: {len(rows)}"
+            },
+            files={
+                "document": (file_name, file_obj, "text/csv")
+            },
             timeout=40
         )
+
         result = response.json()
+
         if not result.get("ok"):
             log.error("CSV export failed: %s", result)
             send(chat_id, "⚠️ Не удалось отправить файл. Попробуйте позже.")
+
     except Exception:
         log.exception("CSV export failed")
         send(chat_id, "⚠️ Ошибка при подготовке экспорта.")
@@ -794,33 +802,48 @@ def notify(company_id, message):
 # ---------------- GEMINI AI ----------------
 
 def reserve_ai_request(company_id, user_id):
-    """Reserve one daily AI request for this company; count failed attempts too."""
+    """Резервирует дневной AI-запрос для компании."""
     if AI_DAILY_LIMIT <= 0:
         return None, 0
 
     with db() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT pg_advisory_xact_lock(%s)", (company_id,))
             cur.execute(
-                """SELECT COUNT(*) AS n FROM ai_usage
+                "SELECT pg_advisory_xact_lock(%s)",
+                (company_id,)
+            )
+
+            cur.execute(
+                """SELECT COUNT(*) AS n
+                   FROM ai_usage
                    WHERE company_id=%s
                      AND created_at >= date_trunc('day', NOW())""",
                 (company_id,)
             )
+
             used = cur.fetchone()["n"]
+
             if used >= AI_DAILY_LIMIT:
                 return None, used
+
             cur.execute(
                 """INSERT INTO ai_usage(company_id,user_id,model,status)
-                   VALUES(%s,%s,%s,'reserved') RETURNING id""",
-                (company_id, user_id, os.getenv("GEMINI_MODEL", "gemini-3.8-flash"))
+                   VALUES(%s,%s,%s,'reserved')
+                   RETURNING id""",
+                (
+                    company_id,
+                    user_id,
+                    os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+                )
             )
+
             return cur.fetchone()["id"], used + 1
 
 
 def finish_ai_request(request_id, success):
     if not request_id:
         return
+
     run(
         "UPDATE ai_usage SET status=%s WHERE id=%s",
         ("success" if success else "failed", request_id)
@@ -831,27 +854,47 @@ def ai_test_command(chat_id, uid):
     if not is_admin(uid):
         send(chat_id, "⛔ Команда доступна только администратору.")
         return
+
     if not is_configured():
-        send(chat_id, "🔑 Gemini не подключён. Добавьте GEMINI_API_KEY в Render → Environment.")
+        send(
+            chat_id,
+            "🔑 Gemini не подключён. Добавьте GEMINI_API_KEY в Render → Environment."
+        )
         return
+
     try:
         result = test_connection()
-        send(chat_id, "✅ Связь с Gemini работает.\nОтвет модели: " + result)
+        send(
+            chat_id,
+            "✅ Связь с Gemini работает.\nОтвет модели: " + result
+        )
+
     except GeminiError as exc:
-        send(chat_id, "⚠️ Проверка Gemini не прошла.\n" + str(exc))
+        send(
+            chat_id,
+            "⚠️ Проверка Gemini не прошла.\n" + str(exc)
+        )
 
 
 def ai_analyze_command(chat_id, uid, args):
     company, role = company_for(uid)
+
     if not company:
         send(chat_id, "Сначала создайте компанию или присоединитесь к ней.")
         return
+
     if not args.strip().isdigit():
         send(chat_id, "Формат: /ai ID\nНапример: /ai 15")
         return
+
     if not is_configured():
-        send(chat_id, "🔑 Gemini пока не подключён. Администратор должен добавить GEMINI_API_KEY в Render.")
+        send(
+            chat_id,
+            "🔑 Gemini пока не подключён. Администратор должен добавить GEMINI_API_KEY в Render."
+        )
         return
+
+    # Глобальный переключатель остаётся выключенным до проверки правил обработки данных.
     if not AI_ALLOW_LEAD_TEXT:
         send(
             chat_id,
@@ -863,28 +906,65 @@ def ai_analyze_command(chat_id, uid, args):
 
     lead_id = int(args.strip())
     lead = lead_for(lead_id, company["id"])
+
     if not lead:
         send(chat_id, "Заявка не найдена в вашей компании.")
         return
 
+    # Проверяем согласие ДО резервирования лимита и отправки текста.
+    if not lead.get("ai_consent"):
+        send(
+            chat_id,
+            "🔒 Клиент не дал согласие на передачу текста заявки в Gemini. "
+            "AI-анализ этой заявки запрещён."
+        )
+        return
+
     request_id, used = reserve_ai_request(company["id"], uid)
+
     if not request_id:
-        send(chat_id, f"⏳ Дневной лимит AI-запросов компании исчерпан ({used}/{AI_DAILY_LIMIT}). Попробуйте завтра.")
+        send(
+            chat_id,
+            f"⏳ Дневной лимит AI-запросов компании исчерпан "
+            f"({used}/{AI_DAILY_LIMIT}). Попробуйте завтра."
+        )
         return
 
     send(chat_id, f"🧠 Анализирую заявку №{lead_id}…")
+
     try:
-        # Only the request text is sent; client name and phone stay in our database.
-        result = analyze_lead_request(lead.get("request") or "")
+        # В Gemini передаётся только текст заявки, без имени и телефона.
+        result = analyze_lead_request(
+            lead.get("request") or "",
+            consent=True
+        )
+
         finish_ai_request(request_id, True)
-        send(chat_id, f"🤖 AI-анализ заявки №{lead_id}\n\n{result}\n\n⚠️ Это рекомендация модели, а не гарантия продажи.")
+
+        send(
+            chat_id,
+            f"🤖 AI-анализ заявки №{lead_id}\n\n"
+            f"{result}\n\n"
+            "⚠️ Это рекомендация модели, а не гарантия продажи."
+        )
+
     except GeminiError as exc:
         finish_ai_request(request_id, False)
-        send(chat_id, "⚠️ Не удалось проанализировать заявку.\n" + str(exc))
+        send(
+            chat_id,
+            "⚠️ Не удалось проанализировать заявку.\n" + str(exc)
+        )
+
     except Exception:
         finish_ai_request(request_id, False)
-        log.exception("Unexpected AI analysis failure for company_id=%s", company["id"])
-        send(chat_id, "⚠️ Внутренняя ошибка AI-модуля. Подробности записаны в журнал Render.")
+        log.exception(
+            "Unexpected AI analysis failure for company_id=%s",
+            company["id"]
+        )
+        send(
+            chat_id,
+            "⚠️ Внутренняя ошибка AI-модуля. Подробности записаны в журнал Render."
+        )
 
 
 # ---------------- LEADS ----------------
@@ -896,7 +976,14 @@ def lead_for(lead_id, company_id):
     )
 
 
-def create_lead(company_id, name, phone, request_text):
+def create_lead(
+    company_id,
+    name,
+    phone,
+    request_text,
+    client_telegram_id,
+    ai_consent=False
+):
     with db() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -928,11 +1015,28 @@ def create_lead(company_id, name, phone, request_text):
 
             cur.execute(
                 """INSERT INTO leads(
-                    company_id,client_name,phone,request
+                    company_id,
+                    client_name,
+                    phone,
+                    request,
+                    client_telegram_id,
+                    ai_consent,
+                    ai_consent_at
                 )
-                VALUES(%s,%s,%s,%s)
+                VALUES(
+                    %s,%s,%s,%s,%s,%s,
+                    CASE WHEN %s THEN NOW() ELSE NULL END
+                )
                 RETURNING *""",
-                (company_id, name, phone, request_text)
+                (
+                    company_id,
+                    name,
+                    phone,
+                    request_text,
+                    client_telegram_id,
+                    bool(ai_consent),
+                    bool(ai_consent)
+                )
             )
 
             return cur.fetchone(), None
@@ -968,7 +1072,9 @@ def lead_wizard(chat_id, uid, state, data, value):
             data["company_id"],
             data["name"],
             data["phone"],
-            value
+            value,
+            uid,
+            data.get("ai_consent", False)
         )
 
         clear_state(uid)
@@ -1091,12 +1197,21 @@ def apply_promo(chat_id, uid, code):
         f"Для покупки используй:\n"
         f"/buy {promo['plan_code']}"
     )
-    # ---------------- PAYMENTS ----------------
+
+
+# ---------------- PAYMENTS ----------------
 
 def plans_text():
-    lines = ["💳 Тарифы LEADPULSE", "", "Выберите подходящий тариф:", ""]
+    lines = [
+        "💳 Тарифы LEADPULSE",
+        "",
+        "Выберите подходящий тариф:",
+        ""
+    ]
+
     for code, p in PLANS.items():
         limit = p["leads"] if p["leads"] is not None else "∞"
+
         lines.extend([
             f"{'🆓' if code == 'free' else '💎'} {p['name']}",
             f"💰 {p['rub']} ₽ / 30 дней" if code != "free" else "Бесплатно",
@@ -1104,9 +1219,11 @@ def plans_text():
             f"📥 Заявки: {limit}",
             f"👥 Пользователи: {p['users']}",
         ])
+
         lines.extend(f"✨ {feature}" for feature in p["features"])
         lines.append("")
-    return "\\n".join(line for line in lines if line != "")
+
+    return "\n".join(line for line in lines if line != "")
 
 
 def plans_markup():
@@ -1169,6 +1286,7 @@ def expire_pending_payments():
                      )
                    FOR UPDATE"""
             )
+
             rows = cur.fetchall()
 
             for p in rows:
@@ -1289,7 +1407,8 @@ def invoice(chat_id, company, code, uid=None):
         "chat_id": chat_id,
         "title": f"LEADPULSE — {plan['name']}",
         "description": (
-            f"Подписка {plan['name']} на {int(promo['duration_days']) if promo else 30} дней."
+            f"Подписка {plan['name']} на "
+            f"{int(promo['duration_days']) if promo else 30} дней."
             + (
                 f" Скидка {final_discount}%."
                 if final_discount else ""
@@ -1300,7 +1419,10 @@ def invoice(chat_id, company, code, uid=None):
         "currency": "XTR",
         "prices": [
             {
-                "label": f"{plan['name']} — {int(promo['duration_days']) if promo else 30} дней",
+                "label": (
+                    f"{plan['name']} — "
+                    f"{int(promo['duration_days']) if promo else 30} дней"
+                ),
                 "amount": amount
             }
         ]
@@ -1342,8 +1464,6 @@ def invoice(chat_id, company, code, uid=None):
         f"🧾 Счёт на оплату тарифа {plan['name']} создан.\n"
         f"Стоимость: {amount} ⭐"
     )
-
-
 
 
 def precheckout(q):
@@ -1575,6 +1695,8 @@ def successful_payment(message):
 
             sub = cur.fetchone()
 
+            duration_days = int(raw.get("duration_days", 30))
+
             if (
                 sub
                 and sub["plan_code"] == plan_code
@@ -1587,8 +1709,9 @@ def successful_payment(message):
                        SET ends_at=ends_at+(%s * INTERVAL '1 day'),
                            updated_at=NOW()
                        WHERE company_id=%s""",
-                    (int(raw.get("duration_days", 30)), company_id)
+                    (duration_days, company_id)
                 )
+
             else:
                 cur.execute(
                     """INSERT INTO subscriptions(
@@ -1604,7 +1727,7 @@ def successful_payment(message):
                         starts_at=NOW(),
                         ends_at=EXCLUDED.ends_at,
                         updated_at=NOW()""",
-                    (company_id, plan_code, int(raw.get("duration_days", 30)))
+                    (company_id, plan_code, duration_days)
                 )
 
             cur.execute(
@@ -1618,14 +1741,14 @@ def successful_payment(message):
     send(
         uid,
         "✅ Оплата успешно прошла!\n\n"
-        f"Ваш тариф {PLANS[plan_code]['name']} активирован на 30 дней.\n"
+        f"Ваш тариф {PLANS[plan_code]['name']} активирован на "
+        f"{duration_days} дней.\n"
         "Спасибо, что пользуетесь LEADPULSE! 🚀"
     )
 
     return True
-
-
-# ---------------- SPAM PROTECTION ----------------
+    
+    # ---------------- SPAM PROTECTION ----------------
 
 def spam_allowed(uid):
     if not uid:
@@ -1662,11 +1785,10 @@ def spam_allowed(uid):
 
             row = cur.fetchone()
 
-            if row["message_count"] > 8:
-                return False
+            return row["message_count"] <= 8
 
-            return True
-            # ---------------- MESSAGE WIZARDS ----------------
+
+# ---------------- MESSAGE WIZARDS ----------------
 
 def message_wizard(chat_id, uid, text):
     state_data = get_state(uid)
@@ -1716,7 +1838,9 @@ def message_wizard(chat_id, uid, text):
         return True
 
     if state == "company_description":
-        data["description"] = "" if text.strip() == "—" else text.strip()
+        data["description"] = (
+            "" if text.strip() == "—" else text.strip()
+        )
 
         if len(data["description"]) > 500:
             send(chat_id, "Описание не должно превышать 500 символов.")
@@ -1963,11 +2087,36 @@ def start_user(chat_id, uid, args=""):
             return
 
         if is_lead_link:
-            set_state(uid, "lead_name", {"company_id": c["id"]})
+            # Состояние сохраняем ДО показа кнопок согласия.
+            set_state(
+                uid,
+                "lead_consent",
+                {
+                    "company_id": c["id"],
+                    "ai_consent": False
+                }
+            )
+
             send(
                 chat_id,
                 f"📥 Заявка в компанию «{c['name']}»\n\n"
-                "Введите ваше имя. Для отмены — /cancel."
+                "Перед отправкой заявки ознакомьтесь с информацией:\n\n"
+                "Если вы согласитесь, текст вашего обращения может "
+                "передаваться Google Gemini для AI-анализа.\n"
+                "Ваше имя и телефон в Gemini не передаются.\n\n"
+                "Вы можете отказаться. Это никак не помешает отправить заявку.",
+                ik([
+                    [
+                        {
+                            "text": "✅ Согласен",
+                            "callback_data": "lead_consent_yes"
+                        },
+                        {
+                            "text": "❌ Отказываюсь",
+                            "callback_data": "lead_consent_no"
+                        }
+                    ]
+                ])
             )
             return
 
@@ -1977,7 +2126,11 @@ def start_user(chat_id, uid, args=""):
 
         with db() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT pg_advisory_xact_lock(%s)", (c["id"],))
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock(%s)",
+                    (c["id"],)
+                )
+
                 cur.execute(
                     """SELECT id FROM employees
                        WHERE company_id=%s AND user_id=%s""",
@@ -2015,6 +2168,7 @@ def start_user(chat_id, uid, args=""):
             f"✅ Вы присоединились к компании «{c['name']}»!",
             keyboard()
         )
+
         notify(c["id"], f"👤 Новый сотрудник присоединился: {uid}")
         return
 
@@ -2037,6 +2191,33 @@ def start_user(chat_id, uid, args=""):
         )
 
 
+def revoke_ai_consent(chat_id, uid):
+    updated = run(
+        """UPDATE leads
+           SET ai_consent=FALSE,
+               ai_consent_at=NULL
+           WHERE client_telegram_id=%s
+             AND ai_consent=TRUE
+           RETURNING id""",
+        (uid,),
+        returning=True
+    )
+
+    if not updated:
+        send(
+            chat_id,
+            "ℹ️ У вас нет активных согласий на AI-анализ."
+        )
+        return
+
+    send(
+        chat_id,
+        "🔒 Согласие отозвано. Новые AI-анализы ваших заявок запрещены.\n\n"
+        "Отзыв согласия не удаляет данные или результаты, "
+        "которые могли быть переданы Google Gemini ранее."
+    )
+
+
 def handle_command(chat_id, uid, command, args):
     if command == "/start":
         start_user(chat_id, uid, args)
@@ -2045,6 +2226,17 @@ def handle_command(chat_id, uid, command, args):
     if command == "/cancel":
         clear_state(uid)
         send(chat_id, "Действие отменено.", keyboard())
+        return
+
+    if command == "/aiconsent":
+        if args.strip().lower() == "revoke":
+            revoke_ai_consent(chat_id, uid)
+        else:
+            send(
+                chat_id,
+                "Чтобы отозвать согласие на AI-анализ, отправьте:\n"
+                "/aiconsent revoke"
+            )
         return
 
     if command == "/help":
@@ -2059,8 +2251,9 @@ def handle_command(chat_id, uid, command, args):
             "/employees — сотрудники\n"
             "/export — экспорт заявок в CSV (PRO+)\n"
             "/note ID текст — заметка к заявке (PRO+)\n"
-            "/ai ID — AI-анализ заявки (тестовый лимит)\n"
+            "/ai ID — AI-анализ заявки\n"
             "/aitest — проверить подключение Gemini (администратор)\n"
+            "/aiconsent revoke — отозвать согласие на AI-анализ\n"
             "/subscription — подписка\n"
             "/plans — тарифы\n"
             "/buy start — купить START\n"
@@ -2125,34 +2318,56 @@ def handle_command(chat_id, uid, command, args):
 
     if command == "/export":
         c, role = company_for(uid)
+
         if not c:
             send(chat_id, "Сначала создайте компанию.")
             return
+
         send_csv(chat_id, c["id"])
         return
 
     if command == "/note":
         c, role = company_for(uid)
+
         if not c:
             send(chat_id, "Сначала создайте компанию.")
             return
+
         if not plan_allows(c["id"], "pro"):
-            send(chat_id, "🔒 Внутренние заметки доступны на PRO и BUSINESS. Используйте /plans.")
+            send(
+                chat_id,
+                "🔒 Внутренние заметки доступны на PRO и BUSINESS. Используйте /plans."
+            )
             return
+
         parts = args.split(maxsplit=1)
-        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].strip():
+
+        if (
+            len(parts) != 2
+            or not parts[0].isdigit()
+            or not parts[1].strip()
+        ):
             send(chat_id, "Формат: /note ID текст заметки")
             return
-        lead_id, note_text = int(parts[0]), parts[1].strip()
+
+        lead_id = int(parts[0])
+        note_text = parts[1].strip()
+
         if len(note_text) > 1000:
             send(chat_id, "Заметка не должна превышать 1000 символов.")
             return
+
         updated = run(
             """UPDATE leads SET note=%s,updated_at=NOW()
                WHERE id=%s AND company_id=%s RETURNING id""",
-            (note_text, lead_id, c["id"]), returning=True
+            (note_text, lead_id, c["id"]),
+            returning=True
         )
-        send(chat_id, "✅ Заметка сохранена." if updated else "Заявка не найдена.")
+
+        send(
+            chat_id,
+            "✅ Заметка сохранена." if updated else "Заявка не найдена."
+        )
         return
 
     if command == "/aitest":
@@ -2195,7 +2410,10 @@ def handle_command(chat_id, uid, command, args):
         code = args.strip().lower()
 
         if not code:
-            send(chat_id, "Укажите тариф: /buy start, /buy pro или /buy business")
+            send(
+                chat_id,
+                "Укажите тариф: /buy start, /buy pro или /buy business"
+            )
             return
 
         invoice(chat_id, c, code, uid)
@@ -2232,16 +2450,61 @@ def handle_command(chat_id, uid, command, args):
 
 def handle_callback(q):
     callback_id = q.get("id")
-    telegram_user = q.get("from") or {}
-    uid = telegram_user.get("id")
+    uid = q.get("from", {}).get("id")
     data = q.get("data", "")
     chat_id = q.get("message", {}).get("chat", {}).get("id")
 
-    if not uid or not chat_id:
+    if not uid or not callback_id:
+        return
+
+    # Обрабатываем согласие ДО поиска компании пользователя:
+    # клиент заявки не обязан состоять в компании.
+    if data in ("lead_consent_yes", "lead_consent_no"):
+        state_data = get_state(uid)
+
+        if (
+            not state_data
+            or state_data["state"] != "lead_consent"
+        ):
+            answer(callback_id, "Эта форма уже неактивна. Откройте ссылку заново.")
+            return
+
+        state = state_data["data"] or {}
+        company_id = state.get("company_id")
+
+        if not company_id:
+            clear_state(uid)
+            answer(callback_id, "Не удалось определить компанию. Откройте ссылку заново.")
+            return
+
+        consent = data == "lead_consent_yes"
+
+        set_state(
+            uid,
+            "lead_name",
+            {
+                "company_id": company_id,
+                "ai_consent": consent
+            }
+        )
+
+        answer(
+            callback_id,
+            "Согласие принято." if consent else "Отказ сохранён."
+        )
+
+        if chat_id:
+            send(
+                chat_id,
+                "👤 Введите ваше имя. Для отмены — /cancel."
+            )
+
+        return
+
+    if not chat_id:
         answer(callback_id)
         return
 
-    remember_telegram_user(telegram_user)
     c, role = company_for(uid)
 
     if data.startswith("buy_"):
@@ -2284,15 +2547,35 @@ def handle_callback(q):
             ik(
                 [
                     [
-                        {"text": "🆕 Новая", "callback_data": f"status_{lead_id}_new"},
-                        {"text": "🔄 В работе", "callback_data": f"status_{lead_id}_in_progress"}
+                        {
+                            "text": "🆕 Новая",
+                            "callback_data": f"status_{lead_id}_new"
+                        },
+                        {
+                            "text": "🔄 В работе",
+                            "callback_data": f"status_{lead_id}_in_progress"
+                        }
                     ],
-                    [{"text": "✅ Закрыть", "callback_data": f"status_{lead_id}_closed"}]
+                    [
+                        {
+                            "text": "✅ Закрыть",
+                            "callback_data": f"status_{lead_id}_closed"
+                        }
+                    ]
                 ] + (
                     [[
-                        {"text": "⬇️ Низкий", "callback_data": f"priority_{lead_id}_low"},
-                        {"text": "➡️ Обычный", "callback_data": f"priority_{lead_id}_normal"},
-                        {"text": "⬆️ Высокий", "callback_data": f"priority_{lead_id}_high"}
+                        {
+                            "text": "⬇️ Низкий",
+                            "callback_data": f"priority_{lead_id}_low"
+                        },
+                        {
+                            "text": "➡️ Обычный",
+                            "callback_data": f"priority_{lead_id}_normal"
+                        },
+                        {
+                            "text": "⬆️ Высокий",
+                            "callback_data": f"priority_{lead_id}_high"
+                        }
                     ]] if plan_allows(c["id"], "start") else []
                 )
             )
@@ -2303,22 +2586,31 @@ def handle_callback(q):
         if not c or not plan_allows(c["id"], "start"):
             answer(callback_id, "Приоритеты доступны на START и выше.")
             return
+
         parts = data.split("_", 2)
+
         if len(parts) != 3:
             answer(callback_id, "Некорректный запрос.")
             return
-        lead_id, priority = integer(parts[1]), parts[2]
+
+        lead_id = integer(parts[1])
+        priority = parts[2]
+
         if not lead_id or priority not in PRIORITIES:
             answer(callback_id, "Некорректный приоритет.")
             return
+
         updated = run(
             """UPDATE leads SET priority=%s,updated_at=NOW()
                WHERE id=%s AND company_id=%s RETURNING id""",
-            (priority, lead_id, c["id"]), returning=True
+            (priority, lead_id, c["id"]),
+            returning=True
         )
+
         if not updated:
             answer(callback_id, "Заявка не найдена.")
             return
+
         answer(callback_id, "Приоритет обновлён.")
         lead = lead_for(lead_id, c["id"])
         send(chat_id, lead_details(lead, c["id"]))
@@ -2342,7 +2634,7 @@ def handle_callback(q):
             answer(callback_id, "Некорректный статус.")
             return
 
-        if role != "owner" and role != "employee":
+        if role not in ("owner", "employee"):
             answer(callback_id, "Нет доступа.")
             return
 
@@ -2362,7 +2654,6 @@ def handle_callback(q):
         answer(callback_id, "Статус обновлён.")
 
         updated = lead_for(lead_id, c["id"])
-
         send(chat_id, lead_details(updated, c["id"]))
         return
 
@@ -2373,14 +2664,11 @@ def handle_callback(q):
 
 def handle_message(message):
     chat_id = message.get("chat", {}).get("id")
-    telegram_user = message.get("from") or {}
-    uid = telegram_user.get("id")
+    uid = message.get("from", {}).get("id")
     text = message.get("text", "")
 
     if not chat_id or not uid:
         return
-
-    remember_telegram_user(telegram_user)
 
     # Платежи обрабатываем до проверки спама,
     # чтобы не потерять подтверждение оплаты.
@@ -2459,6 +2747,7 @@ def handle_message(message):
 
     send(chat_id, "Не понял команду. Используйте /help.")
 
+
 # ---------------- FLASK WEBHOOK ----------------
 
 @app.route("/", methods=["GET"])
@@ -2470,6 +2759,7 @@ def index():
 def health():
     try:
         one("SELECT 1")
+
         return {
             "status": "ok",
             "database": "connected"
