@@ -107,8 +107,13 @@ def test_connection():
     )
 
 
-def analyze_lead_request(request_text):
-    """Анализирует текст заявки и предлагает следующие действия."""
+def analyze_lead_request(request_text, *, consent=False):
+    """Анализирует заявку только при явно подтверждённом согласии."""
+    if consent is not True:
+        raise GeminiError(
+            "AI-анализ запрещён: для этой заявки нет подтверждённого согласия клиента."
+        )
+
     request_text = str(request_text or "").strip()
 
     if not request_text:
