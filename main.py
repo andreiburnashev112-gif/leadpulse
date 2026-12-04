@@ -544,7 +544,7 @@ def company_code(code):
 
 def company_url(c):
     return f"https://t.me/LeadPulseSystemBot?start=lead_{c['invite_code']}"
-    def employee_url(c):
+def employee_url(c):
     return f"https://t.me/LeadPulseSystemBot?start={c['invite_code']}"
 
 
